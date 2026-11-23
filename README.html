@@ -4,9 +4,43 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script>
+  /* 默认深色；仅当用户此前显式选择过浅色时才恢复，避免主题闪烁 */
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem('backup-doc-theme'); } catch (e) {}
+    document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : 'dark');
+  })();
+</script>
 <title>backup · Linux 服务器通用备份与恢复脚本</title>
 <style>
   :root {
+    /* 默认主题：深色 */
+    --bg: #0d1117;
+    --bg2: #161b22;
+    --ink: #e6edf3;
+    --muted: #8b98a5;
+    --rule: #2b333d;
+    --accent: #2dd4bf;
+    --accent2: #f5a524;
+    --accent-soft: rgba(45, 212, 191, 0.12);
+    --accent-line: rgba(45, 212, 191, 0.45);
+    --accent2-soft: rgba(245, 165, 36, 0.10);
+    --accent2-line: rgba(245, 165, 36, 0.45);
+    --glow1: rgba(45, 212, 191, 0.09);
+    --glow2: rgba(45, 212, 191, 0.05);
+    --pre-bg: #0f1720;
+    --pre-ink: #dbe4ec;
+    --pre-rule: #1d2b38;
+    --pre-comment: #6f8499;
+    --pre-keyword: #5eead4;
+    --radius: 8px;
+    --mono: "SF Mono", "JetBrains Mono", "Fira Code", ui-monospace, Consolas, "Noto Sans Mono CJK SC", "Courier New", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+
+  /* 用户显式切换后的浅色主题 */
+  [data-theme="light"] {
     --bg: #ffffff;
     --bg2: #f5f7f8;
     --ink: #16202a;
@@ -14,9 +48,17 @@
     --rule: #e2e7eb;
     --accent: #0f766e;
     --accent2: #b45309;
-    --radius: 8px;
-    --mono: "SF Mono", "JetBrains Mono", "Fira Code", ui-monospace, Consolas, "Noto Sans Mono CJK SC", "Courier New", monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --accent-soft: rgba(15, 118, 110, 0.06);
+    --accent-line: rgba(15, 118, 110, 0.30);
+    --accent2-soft: rgba(180, 83, 9, 0.06);
+    --accent2-line: rgba(180, 83, 9, 0.40);
+    --glow1: rgba(15, 118, 110, 0.07);
+    --glow2: rgba(15, 118, 110, 0.045);
+    --pre-bg: #f5f7f8;
+    --pre-ink: #16202a;
+    --pre-rule: #e2e7eb;
+    --pre-comment: #6a7785;
+    --pre-keyword: #0f766e;
   }
 
   * { box-sizing: border-box; }
@@ -49,10 +91,11 @@
   .cover {
     border-bottom: 1px solid var(--rule);
     background:
-      radial-gradient(circle at 12% -20%, rgba(15,118,110,0.07), transparent 42%),
-      radial-gradient(circle at 88% 0%, rgba(15,118,110,0.045), transparent 46%);
+      radial-gradient(circle at 12% -20%, var(--glow1), transparent 42%),
+      radial-gradient(circle at 88% 0%, var(--glow2), transparent 46%);
   }
   .cover-inner {
+    position: relative;
     max-width: 1180px;
     margin: 0 auto;
     padding: 56px 28px 40px;
@@ -98,7 +141,33 @@
     color: var(--muted);
     background: var(--bg);
   }
-  .badge.accent { color: var(--accent); border-color: rgba(15,118,110,0.3); background: rgba(15,118,110,0.06); }
+  .badge.accent { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+
+  /* ---------- Theme toggle ---------- */
+  .theme-toggle {
+    position: absolute;
+    top: 22px;
+    right: 28px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 0.76rem;
+    line-height: 1;
+    padding: 7px 12px;
+    border: 1px solid var(--rule);
+    border-radius: 999px;
+    background: var(--bg);
+    color: var(--muted);
+    cursor: pointer;
+    transition: color .15s, border-color .15s, background .15s;
+  }
+  .theme-toggle:hover { color: var(--accent); border-color: var(--accent-line); }
+  .theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .theme-toggle svg { width: 15px; height: 15px; display: block; }
+  .theme-toggle .icon-moon { display: none; }
+  [data-theme="light"] .theme-toggle .icon-sun { display: none; }
+  [data-theme="light"] .theme-toggle .icon-moon { display: block; }
 
   /* ---------- Sidebar TOC ---------- */
   .toc {
@@ -166,7 +235,7 @@
   p { margin: 0 0 14px; }
   main > section > p:last-child { margin-bottom: 0; }
 
-  a.inline { color: var(--accent); text-decoration: none; border-bottom: 1px solid rgba(15,118,110,0.35); }
+  a.inline { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--accent-line); }
   a.inline:hover { border-bottom-color: var(--accent); }
 
   ul, ol { margin: 0 0 16px; padding-left: 1.4rem; }
@@ -187,13 +256,13 @@
     font-family: var(--mono);
     font-size: 0.84rem;
     line-height: 1.6;
-    background: #0f1720;
-    color: #dbe4ec;
+    background: var(--pre-bg);
+    color: var(--pre-ink);
     border-radius: var(--radius);
     padding: 16px 18px;
     overflow-x: auto;
     margin: 0 0 18px;
-    border: 1px solid #1d2b38;
+    border: 1px solid var(--pre-rule);
   }
   pre code {
     background: none;
@@ -202,8 +271,8 @@
     color: inherit;
     font-size: inherit;
   }
-  pre .c { color: #6f8499; }   /* comment */
-  pre .k { color: #5eead4; }   /* keyword / accent */
+  pre .c { color: var(--pre-comment); }   /* comment */
+  pre .k { color: var(--pre-keyword); }   /* keyword / accent */
 
   /* ---------- Callouts ---------- */
   .callout {
@@ -241,7 +310,7 @@
     background: var(--bg);
     transition: border-color .15s, transform .15s;
   }
-  .features li:hover { border-color: rgba(15,118,110,0.4); }
+  .features li:hover { border-color: var(--accent-line); }
   .features .ft {
     font-weight: 650;
     display: block;
@@ -291,7 +360,7 @@
     color: var(--ink);
   }
   tbody tr:last-child td { border-bottom: none; }
-  tbody tr:hover { background: rgba(15,118,110,0.035); }
+  tbody tr:hover { background: var(--accent-soft); }
   td code, th code { white-space: nowrap; }
   .req { color: var(--accent2); font-weight: 650; }
   .ok { color: var(--accent); font-weight: 650; }
@@ -314,8 +383,8 @@
     color: var(--ink);
     white-space: nowrap;
   }
-  .flow-step.hi { border-color: rgba(15,118,110,0.45); background: rgba(15,118,110,0.07); color: var(--accent); font-weight: 600; }
-  .flow-step.warn { border-color: rgba(180,83,9,0.4); background: rgba(180,83,9,0.06); color: var(--accent2); }
+  .flow-step.hi { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .flow-step.warn { border-color: var(--accent2-line); background: var(--accent2-soft); color: var(--accent2); }
   .flow-arrow { color: var(--muted); font-size: 0.9rem; }
 
   /* ---------- FAQ ---------- */
@@ -384,14 +453,23 @@
   @media (max-width: 640px) {
     body { font-size: 15px; }
     .cover-inner { padding: 40px 20px 28px; }
+    .theme-toggle { top: 14px; right: 20px; }
     main { padding: 20px 0 60px; }
     h2 { font-size: 1.3rem; }
   }
   @media print {
-    .toc { display: none; }
+    :root, [data-theme="light"] {
+      --bg: #ffffff; --bg2: #f5f7f8; --ink: #16202a; --muted: #5d6b78; --rule: #e2e7eb;
+      --accent: #0f766e; --accent2: #b45309;
+      --accent-soft: rgba(15,118,110,0.06); --accent-line: rgba(15,118,110,0.30);
+      --accent2-soft: rgba(180,83,9,0.06); --accent2-line: rgba(180,83,9,0.40);
+      --glow1: transparent; --glow2: transparent;
+      --pre-bg: #f5f7f8; --pre-ink: #16202a; --pre-rule: #e2e7eb;
+      --pre-comment: #6a7785; --pre-keyword: #0f766e;
+    }
+    .toc, .theme-toggle { display: none; }
     .layout { grid-template-columns: 1fr; }
     .cover { background: none; }
-    pre { background: #f5f7f8; color: #16202a; border-color: var(--rule); }
     section { page-break-inside: avoid; }
   }
 </style>
@@ -400,6 +478,11 @@
 
 <header class="cover">
   <div class="cover-inner">
+    <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换明暗主题" title="切换明暗主题">
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      <span class="tt-text">浅色模式</span>
+    </button>
     <p class="eyebrow">Linux Server Tooling</p>
     <h1><span class="go">backup</span> — 通用备份与恢复脚本</h1>
     <p class="lede">
@@ -513,7 +596,7 @@ BACKUP_DIR="/var/backups/myapp"</code></pre>
           <thead><tr><th>选项</th><th>说明</th></tr></thead>
           <tbody>
             <tr><td><code>--restore-latest</code></td><td>将 <code>BACKUP_DIR</code> 中最新的备份恢复到 <code>SOURCE_DIR</code>（交互式，带完整性预检与失败回滚）。</td></tr>
-            <tr><td><code>--target-dir &lt;目录&gt;</code></td><td>覆盖 <code>SOURCE_DIR</code>，对备份和恢复模式均生效（最高优先级；相对路径相对当前工作目录）。</td></tr>
+            <tr><td><code>--target-dir &lt;目录&gt;</code><br><code>--target-dir=&lt;目录&gt;</code></td><td>覆盖 <code>SOURCE_DIR</code>，对备份和恢复模式均生效（最高优先级；相对路径相对当前工作目录）。</td></tr>
             <tr><td><code>-h</code>, <code>--help</code></td><td>显示完整帮助并退出。</td></tr>
           </tbody>
         </table>
@@ -539,7 +622,7 @@ BACKUP_DIR="/var/backups/myapp"</code></pre>
 
       <div class="callout">
         <span class="ct">兼容别名</span>
-        旧的短名 <code>STOP_CMD</code>、<code>START_CMD</code>、<code>SRC_DIR</code> 仍然可用（已废弃）；当新旧同时设置时，全称优先。
+        旧的短名 <code>STOP_CMD</code>、<code>START_CMD</code>、<code>SRC_DIR</code>、<code>PRE_BACKUP_CMD</code>、<code>POST_BACKUP_CMD</code> 仍然可用（已废弃）；当新旧同时设置时，全称优先。
       </div>
 
       <div class="table-wrap">
@@ -727,7 +810,7 @@ POST_BACKUP_COMMAND_1="find /var/tmp -name '*.tmp' -mtime +7 -delete"</code></pr
         <li><strong>语法</strong>：仅使用 POSIX 标准（<code>[ ]</code> 判断、<code>.</code> 加载、无数组 / 关联数组 / bash 字符串截取）。</li>
         <li><strong>命令</strong>：<code>date +%Y%m%d_%H%M%S</code>、<code>tar -zcf</code>/<code>-zxf</code> 搭配 <code>-C</code>、<code>ls</code> + <code>sort</code>、<code>mkdir</code> 锁，均使用标准参数。</li>
         <li>
-          <strong>测试覆盖</strong>：已通过 <code>sh</code> 与 <code>bash</code> 语法校验，并覆盖备份成功、配置缺失、停服失败（含尝试启服）、打包 / 校验失败、滚动清理、环境变量覆写、默认值、参数校验、源目录缺失、根目录恢复拒绝、相对路径跨 CWD、并发锁阻断与失效锁恢复、<code>STOP_COMMAND</code> 无 <code>START_COMMAND</code> 拒绝恢复、前后置钩子链执行（编号扩展、空项跳过、序号不连续）、钩子失败不中断备份与钩子链（含钩子内 <code>exit</code> 的子 shell 隔离）、旧短名别名兼容；以及恢复全流程（覆盖、先备份再恢复、取消、目标目录、环境变量覆盖、无备份归档、非 1/2 默认取消、损坏归档拒收、多顶层条目归档、空格路径）。
+          <strong>测试覆盖</strong>：已通过 <code>sh</code> 与 <code>bash</code> 语法校验，并覆盖备份成功、配置缺失、停服失败（含尝试启服）、打包 / 校验失败、滚动清理、环境变量覆写、默认值、参数校验、源目录缺失、根目录恢复拒绝、相对路径跨 CWD、并发锁阻断与失效锁恢复、<code>STOP_COMMAND</code> 无 <code>START_COMMAND</code> 拒绝恢复、前后置钩子链执行（编号扩展、空项跳过、序号不连续）、钩子失败不中断备份与钩子链（含钩子内 <code>exit</code> 的子 shell 隔离）、5 个旧短名别名（<code>STOP_CMD</code> / <code>START_CMD</code> / <code>SRC_DIR</code> / <code>PRE_BACKUP_CMD</code> / <code>POST_BACKUP_CMD</code>）兼容；以及恢复全流程（覆盖、先备份再恢复、取消、目标目录、环境变量覆盖、无备份归档、非 1/2 默认取消、损坏归档拒收、多顶层条目归档、空格路径）。
         </li>
       </ul>
     </section>
@@ -811,6 +894,26 @@ POST_BACKUP_COMMAND_1="find /var/tmp -name '*.tmp' -mtime +7 -delete"</code></pr
     <span>配置优先级：系统环境变量 &gt; <code>.env</code> &gt; 内置默认值</span>
   </div>
 </footer>
+
+<script>
+  (function () {
+    var root = document.documentElement;
+    var btn = document.getElementById('theme-toggle');
+    var label = btn && btn.querySelector('.tt-text');
+    var KEY = 'backup-doc-theme';
+    function syncLabel() {
+      if (label) label.textContent = root.getAttribute('data-theme') === 'dark' ? '浅色模式' : '深色模式';
+    }
+    syncLabel();
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      try { localStorage.setItem(KEY, next); } catch (e) {}
+      syncLabel();
+    });
+  })();
+</script>
 
 <script>
   (function () {

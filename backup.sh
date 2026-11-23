@@ -30,6 +30,7 @@ Modes (mutually exclusive; default when no mode option is given is backup):
 
 Options:
   --target-dir DIR       Override SOURCE_DIR for this run (applies to both modes).
+  --target-dir=DIR       Same as above; both forms are accepted.
                          A relative DIR resolves against the current working
                          directory.
   -h, --help             Show this help and exit.
@@ -54,7 +55,7 @@ Configuration (system env > .env file > built-in defaults):
 
 Notes:
   Deprecated short-name aliases are still accepted: STOP_CMD, START_CMD,
-  SRC_DIR (full names win when both are set).
+  SRC_DIR, PRE_BACKUP_CMD, POST_BACKUP_CMD (full names win when both are set).
   Hooks apply to backup mode only; a hook failure is logged as a warning
   and never aborts the backup. Each hook supports one unnumbered command
   plus up to 10 numbered commands (_1 .. _10), executed in that order.
