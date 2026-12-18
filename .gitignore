@@ -9,3 +9,7 @@ logs/
 
 # Agents
 .workbuddy/
+
+# Python bytecode cache
+__pycache__/
+*.pyc
