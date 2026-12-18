@@ -491,11 +491,11 @@
     </p>
     <div class="badges">
       <span class="badge accent">POSIX</span>
-      <span class="badge accent">sh / bash</span>
-      <span class="badge">配置与逻辑分离</span>
-      <span class="badge">并发锁</span>
+      <span class="badge accent">sh / bash / busybox</span>
+      <span class="badge">原子落盘</span>
+      <span class="badge">SHA-256 校验和</span>
+      <span class="badge">flock 并发锁</span>
       <span class="badge">安全回滚</span>
-      <span class="badge">零外部依赖</span>
     </div>
   </div>
 </header>
@@ -509,13 +509,13 @@
     <a href="#quickstart">快速开始</a>
     <a href="#usage">使用方式</a>
     <a href="#config">配置说明</a>
-    <a href="#hooks">钩子说明</a>
     <a href="#backup-flow">备份工作流程</a>
-    <a href="#restore-flow">恢复工作流程</a>
+    <a href="#restore-flow">恢复工作流程（<code>--restore-latest</code> / <code>--restore-file</code>）</a>
     <a href="#errors">异常与兜底</a>
     <a href="#cleanup">滚动清理</a>
     <a href="#logs">日志</a>
     <a href="#examples">使用示例</a>
+    <a href="#dev">开发与测试</a>
     <a href="#compat">兼容性</a>
     <a href="#faq">常见问题</a>
   </aside>
@@ -525,364 +525,439 @@
     <section id="features">
       <h2><span class="num">01</span>特性</h2>
       <ul class="features">
-        <li><span class="ft">POSIX 兼容</span><span class="fd">仅使用标准语法与基础命令，无 bash 专属特性，<code>sh</code> / <code>bash</code> 通用。</span></li>
-        <li><span class="ft">配置与逻辑分离</span><span class="fd">所有可变参数通过 <code>.env</code> / 环境变量注入，脚本本体零修改复用。</span></li>
-        <li><span class="ft">生命周期钩子</span><span class="fd"><code>PRE_BACKUP_COMMAND</code> 与 <code>POST_BACKUP_COMMAND</code> 两组自定义命令，每组支持最多 10 个带序号命令（<code>_1</code> 到 <code>_10</code>）。<code>STOP_COMMAND</code> / <code>START_COMMAND</code> 本质上也是钩子体系的一部分。</span></li>
-        <li><span class="ft">路径锚定脚本目录</span><span class="fd">相对路径的 <code>SOURCE_DIR</code> / <code>BACKUP_DIR</code> / <code>LOG_DIR</code> 相对脚本所在目录解析，cron / 任意 CWD 下行为一致。</span></li>
-        <li><span class="ft">并发锁</span><span class="fd"><code>mkdir</code> 锁防止重复执行（双 cron、手动 + cron），自动清理残留失效锁。</span></li>
-        <li><span class="ft">前置校验</span><span class="fd">必填项、路径、依赖在执行核心逻辑前一次性校验，提前报错终止。</span></li>
-        <li><span class="ft">故障兜底</span><span class="fd"><code>trap</code> 捕获所有退出路径；若服务停止曾被执行，退出时强制尝试启动并释放锁，杜绝业务长期停摆。</span></li>
-        <li><span class="ft">归档完整性校验</span><span class="fd">备份后 <code>tar -tzf</code> 校验；<code>tar</code> 非 0 退出但校验通过时告警保留，校验失败才删除。</span></li>
-        <li><span class="ft">滚动清理</span><span class="fd">按时间戳保留最新 N 份备份与日志，超出自动删除。</span></li>
-        <li><span class="ft">安全恢复</span><span class="fd">先解压校验 → 旧数据同卷重命名挪开 → 新数据就位 → 成功后再删旧数据；失败自动回滚，可选恢复前快照。</span></li>
-        <li><span class="ft">极简输出</span><span class="fd">仅保留关键节点提示，错误信息统一携带返回码。</span></li>
+        <li><span class="ft">POSIX 兼容</span><span class="fd">：仅使用标准语法与基础命令（<code>local</code> 是 dash / BusyBox / bash / ksh / zsh 均支持的扩展，用于隔离函数内变量）。</span></li>
+        <li><span class="ft">配置与逻辑分离</span><span class="fd">：所有可变参数通过 <code>.env</code> / 环境变量注入，脚本本体零修改复用。<code>.env</code> 在子 shell 中加载，无法触碰脚本内部状态；<code>.env</code> 中任何命令失败或语法错误都会直接终止运行并提示。</span></li>
+        <li><span class="ft">路径规范化</span><span class="fd">：<code>SOURCE_DIR</code> / <code>BACKUP_DIR</code> / <code>LOG_DIR</code> 先按脚本目录解析为绝对路径，再做词法规范化（解析 <code>.</code>、<code>..</code>、重复 <code>/</code>），配置笔误不会静默扩大操作范围。</span></li>
+        <li><span class="ft">生命周期钩子</span><span class="fd">：备份与恢复各有 <code>PRE_*_COMMAND</code> / <code>POST_*_COMMAND</code> 两组钩子，每组支持一条基础命令和最多 10 条编号命令（<code>_1</code> 到 <code>_10</code>）。钩子在隔离子 shell 中执行，失败仅告警不中断，失败时会把钩子最后几行输出回显到终端。</span></li>
+        <li><span class="ft">并发锁</span><span class="fd">：优先使用内核 <code>flock</code>（进程退出即自动释放，不存在失效锁）；不支持 <code>flock</code> 的文件系统自动回退到 <code>mkdir</code> 锁，并通过原子重命名接管失效锁。</span></li>
+        <li><span class="ft">归档原子落盘</span><span class="fd">：归档先写入临时名（<code>*.part.&lt;pid&gt;</code>），通过 <code>tar -tzf</code> 校验后才重命名为最终文件名。被中断的运行不会留下"看起来有效"的半成品，也不会占用保留配额。</span></li>
+        <li><span class="ft">完整性校验</span><span class="fd">：每份归档生成 <code>.sha256</code> 校验文件；恢复前校验校验和与归档可读性，损坏的归档自动跳过并回退到上一份。</span></li>
+        <li><span class="ft">安全恢复</span><span class="fd">：解压到目标同文件系统的临时目录 → 旧数据重命名挪开 → 新数据原子重命名就位 → 成功后才删除旧数据；任一步失败自动回滚。拒绝恢复到根目录和一级目录。</span></li>
+        <li><span class="ft">可选预同步模式</span><span class="fd">（<code>STAGING_ENABLED=1</code>）：服务在线时先用 <code>rsync</code> 完成大部分拷贝，只在最后一次增量同步期间停服，停服窗口从"完整压缩时间"缩短到"增量同步时间"。</span></li>
+        <li><span class="ft">滚动清理</span><span class="fd">：按文件名（时间戳）保留最新 N 份备份、日志与恢复前快照；不可读的归档不计数、不删除，仅告警。</span></li>
+        <li><span class="ft">可观测性</span><span class="fd">：日志包含条目数、归档大小与总耗时；<code>--quiet</code> 可静默 INFO 输出；<code>--verify</code> 可对归档做全量读取校验。</span></li>
       </ul>
     </section>
 
     <section id="structure">
       <h2><span class="num">02</span>项目结构</h2>
       <pre><code>.
-├── backup.sh        <span class="c"># 核心备份 / 恢复脚本（POSIX）</span>
-├── .env.example     <span class="c"># 配置模板（复制为 .env 后修改）</span>
-├── .gitignore       <span class="c"># 忽略 .env 与 logs/</span>
-└── README.md        <span class="c"># 项目说明</span></code></pre>
+├── backup.sh          <span class="c"># 核心备份 / 恢复脚本（POSIX）</span>
+├── .env.example       <span class="c"># 配置模板（复制为 .env 后修改）</span>
+├── Makefile           <span class="c"># make check（shellcheck + 测试）</span>
+├── tests/run_tests.sh <span class="c"># 端到端测试（无需框架，sh 直接运行）</span>
+├── .gitignore         <span class="c"># 忽略 .env 与 logs/</span>
+├── docs/review/       <span class="c"># 代码审查报告与修复记录</span>
+└── README.md          <span class="c"># 项目说明</span></code></pre>
       <p>运行后会在配置目录下生成备份包与日志：</p>
-      <pre><code>{BACKUP_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}.tar.gz   <span class="c"># 备份压缩包</span>
-{BACKUP_DIR}/{PREFIX}_backup_before_restore.tar.gz       <span class="c"># 恢复前安全快照（可选）</span>
-{LOG_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}.log          <span class="c"># 备份运行日志</span>
-{LOG_DIR}/{PREFIX}_restore.log                           <span class="c"># 恢复运行日志（每次覆盖）</span>
-{LOG_DIR}/.{PREFIX}_run.lock/                            <span class="c"># 运行锁（退出自动删除）</span></code></pre>
+      <pre><code>{BACKUP_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}.tar.gz           <span class="c"># 备份压缩包</span>
+{BACKUP_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}.tar.gz.sha256   <span class="c"># 校验和</span>
+{BACKUP_DIR}/{PREFIX}_backup_before_restore_{时间戳}.tar.gz    <span class="c"># 恢复前安全快照（可选）</span>
+{BACKUP_DIR}/.staging/                                         <span class="c"># 预同步副本（STAGING_ENABLED=1）</span>
+{LOG_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}.log                 <span class="c"># 备份运行日志</span>
+{LOG_DIR}/{PREFIX}_restore_{YYYYMMDD_HHMMSS}.log                <span class="c"># 恢复运行日志</span>
+{LOG_DIR}/.{PREFIX}.lock                                       <span class="c"># 运行锁文件（flock）</span></code></pre>
     </section>
 
     <section id="quickstart">
       <h2><span class="num">03</span>快速开始</h2>
       <ol>
-        <li>
-          <p>复制配置模板并填写必填项：</p>
-          <pre><code>cp .env.example .env
+        <li>复制配置模板并填写必填项：</li>
+      </ol>
+      <pre><code>cp .env.example .env
 vi .env</code></pre>
-        </li>
-        <li>
-          <p>编辑 <code>.env</code>，至少填写 4 个必填变量（服务停止命令、源数据目录、备份目录、服务启动命令）：</p>
-          <pre><code>STOP_COMMAND="systemctl stop myapp"
+      <ol>
+        <li>编辑 <code>.env</code>，至少填写 4 个必填变量（服务停止命令、源数据目录、备份目录、服务启动命令）：</li>
+      </ol>
+      <pre><code>STOP_COMMAND="systemctl stop myapp"
 START_COMMAND="systemctl start myapp"
 SOURCE_DIR="/opt/myapp/data"
 BACKUP_DIR="/var/backups/myapp"</code></pre>
-        </li>
-        <li>
-          <p>赋予执行权限并运行备份：</p>
-          <pre><code>chmod +x backup.sh
+      <ol>
+        <li>赋予执行权限并运行备份：</li>
+      </ol>
+      <pre><code>chmod +x backup.sh
 ./backup.sh</code></pre>
-        </li>
-        <li>
-          <p>（可选）加入定时任务，每天凌晨 2:30 执行：</p>
-          <pre><code>crontab -e
+      <ol>
+        <li>（可选）加入定时任务，每天凌晨 2:30 执行：</li>
+      </ol>
+      <pre><code>crontab -e
 <span class="c"># 添加：</span>
 30 2 * * * /path/to/backup.sh</code></pre>
-        </li>
-      </ol>
     </section>
 
     <section id="usage">
       <h2><span class="num">04</span>使用方式</h2>
       <pre><code>./backup.sh                                  <span class="c"># 执行备份</span>
-./backup.sh --restore-latest                 <span class="c"># 恢复最新备份</span>
+./backup.sh --restore-latest                 <span class="c"># 恢复最新可用备份</span>
 ./backup.sh --restore-latest --target-dir /new/path
-                                             <span class="c"># 恢复到指定目录</span>
-./backup.sh --help                           <span class="c"># 查看完整用法</span></code></pre>
-
-      <div class="table-wrap">
+                                          <span class="c"># 恢复到指定目录</span>
+./backup.sh --restore-file FILE --yes        <span class="c"># 恢复指定归档（非交互）</span>
+./backup.sh --verify                         <span class="c"># 全量读取并校验最新归档</span>
+./backup.sh --verify-all                     <span class="c"># 校验所有归档</span></code></pre>
+    <div class="table-wrap">
         <table>
           <thead><tr><th>选项</th><th>说明</th></tr></thead>
           <tbody>
-            <tr><td><code>--restore-latest</code></td><td>将 <code>BACKUP_DIR</code> 中最新的备份恢复到 <code>SOURCE_DIR</code>（交互式，带完整性预检与失败回滚）。</td></tr>
-            <tr><td><code>--target-dir &lt;目录&gt;</code><br><code>--target-dir=&lt;目录&gt;</code></td><td>覆盖 <code>SOURCE_DIR</code>，对备份和恢复模式均生效（最高优先级；相对路径相对当前工作目录）。</td></tr>
+            <tr><td><code>--restore-latest</code></td><td>将 <code>BACKUP_DIR</code> 中最新的<strong>可读</strong>备份恢复到 <code>SOURCE_DIR</code>（交互式，带完整性预检与失败回滚）。最新归档损坏时会告警并自动改用上一份。</td></tr>
+            <tr><td><code>--restore-file &lt;文件&gt;</code> / <code>--restore-file=&lt;文件&gt;</code></td><td>恢复指定的归档文件（绝对路径，或相对当前工作目录）。</td></tr>
+            <tr><td><code>--verify</code> / <code>--verify-all</code></td><td>对最新 / 全部归档执行校验和校验与完整解压读取，输出 <code>OK</code> / <code>FAIL</code>，任一失败退出码为 1。不修改任何数据。</td></tr>
+            <tr><td><code>--target-dir &lt;目录&gt;</code> / <code>--target-dir=&lt;目录&gt;</code></td><td>覆盖 <code>SOURCE_DIR</code>，对备份和恢复模式均生效（最高优先级；相对路径相对当前工作目录）。</td></tr>
+            <tr><td><code>-y</code>, <code>--yes</code></td><td>非交互恢复：跳过两步确认，始终先做恢复前安全快照。适合自动化恢复演练。</td></tr>
+            <tr><td><code>-q</code>, <code>--quiet</code></td><td>终端不输出 INFO 行（WARN / ERROR 仍输出，日志文件仍完整记录）。</td></tr>
             <tr><td><code>-h</code>, <code>--help</code></td><td>显示完整帮助并退出。</td></tr>
           </tbody>
         </table>
-      </div>
-
+    </div>
       <h3>退出码</h3>
-      <div class="table-wrap">
+    <div class="table-wrap">
         <table>
           <thead><tr><th>退出码</th><th>含义</th></tr></thead>
           <tbody>
-            <tr><td><code>0</code></td><td>成功，或用户取消恢复。</td></tr>
-            <tr><td><code>1</code></td><td>运行时故障。</td></tr>
-            <tr><td><code>2</code></td><td>命令行用法错误。</td></tr>
+            <tr><td><code>0</code></td><td>成功</td></tr>
+            <tr><td><code>1</code></td><td>运行时故障</td></tr>
+            <tr><td><code>2</code></td><td>命令行用法错误</td></tr>
+            <tr><td><code>3</code></td><td>恢复被用户取消</td></tr>
           </tbody>
         </table>
-      </div>
+    </div>
     </section>
 
     <section id="config">
       <h2><span class="num">05</span>配置说明</h2>
-      <p>所有变量遵循优先级：<strong>系统环境变量 &gt; <code>.env</code> 文件 &gt; 内置默认值</strong>。已存在的系统环境变量不会被 <code>.env</code> 覆盖，支持运行时临时覆写。</p>
-      <p>相对路径（<code>SOURCE_DIR</code>、<code>BACKUP_DIR</code>、<code>LOG_DIR</code>）在配置中一律相对<strong>脚本所在目录</strong>解析；<code>--target-dir</code> 的相对路径相对<strong>当前工作目录</strong>解析（符合命令行直觉）。</p>
-
+      <p>所有变量遵循优先级：<strong>系统环境变量 &gt; <code>.env</code> 文件 &gt; 内置默认值</strong>。已存在的系统环境变量不会被 <code>.env</code> 覆盖（包括设置为空值的情况），支持运行时临时覆写。</p>
+      <p>相对路径（<code>SOURCE_DIR</code>、<code>BACKUP_DIR</code>、<code>LOG_DIR</code>）在配置中一律相对<strong>脚本所在目录</strong>解析；<code>--target-dir</code> 的相对路径相对<strong>当前工作目录</strong>解析（符合命令行直觉）。解析后统一做词法规范化：<code>/opt/app/../data</code> 会变成 <code>/opt/data</code>，因此根目录保护、嵌套检查等基于路径的判断都以真实路径为准。</p>
       <div class="callout">
         <span class="ct">兼容别名</span>
         旧的短名 <code>STOP_CMD</code>、<code>START_CMD</code>、<code>SRC_DIR</code>、<code>PRE_BACKUP_CMD</code>、<code>POST_BACKUP_CMD</code> 仍然可用（已废弃）；当新旧同时设置时，全称优先。
       </div>
-
-      <div class="table-wrap">
+    <div class="table-wrap">
         <table>
           <thead><tr><th>变量</th><th>必填</th><th>默认值</th><th>说明</th></tr></thead>
           <tbody>
-            <tr><td><code>STOP_COMMAND</code></td><td class="req">是（备份）</td><td>—</td><td>停止服务的命令；恢复时若已配置也会先停服。</td></tr>
-            <tr><td><code>START_COMMAND</code></td><td class="req">是（备份）</td><td>—</td><td>启动服务的命令；恢复时若配了 <code>STOP_COMMAND</code> 则必填。</td></tr>
-            <tr><td><code>SOURCE_DIR</code></td><td class="req">是</td><td>—</td><td>待备份/恢复的源数据目录（相对脚本目录或绝对路径）。</td></tr>
-            <tr><td><code>BACKUP_DIR</code></td><td class="req">是</td><td>—</td><td>备份压缩包存放目录（不存在自动创建）。</td></tr>
-            <tr><td><code>PRE_BACKUP_COMMAND</code></td><td>否</td><td>—</td><td>备份前置钩子：加锁后、停服与打包前执行（如数据库导出、GC）。</td></tr>
-            <tr><td><code>PRE_BACKUP_COMMAND_1..10</code></td><td>否</td><td>—</td><td>前置钩子的编号扩展，按 <code>_1</code> 到 <code>_10</code> 升序在基础命令之后执行。</td></tr>
-            <tr><td><code>POST_BACKUP_COMMAND</code></td><td>否</td><td>—</td><td>备份后置钩子：归档校验通过、启服之后、滚动清理之前执行（如收尾清理）。</td></tr>
-            <tr><td><code>POST_BACKUP_COMMAND_1..10</code></td><td>否</td><td>—</td><td>后置钩子的编号扩展，规则同前置编号钩子。</td></tr>
-            <tr><td><code>MAX_BACKUPS</code></td><td>否</td><td><code>30</code></td><td>备份包与日志共享的最大保留份数（正整数）。</td></tr>
-            <tr><td><code>BACKUP_PREFIX</code></td><td>否</td><td><code>app</code></td><td>备份包与日志文件名前缀（也是锁文件名的一部分）。</td></tr>
-            <tr><td><code>LOG_DIR</code></td><td>否</td><td><code>./logs/</code></td><td>日志与运行锁目录（不存在自动创建）。</td></tr>
+            <tr><td><code>STOP_COMMAND</code></td><td class="req">是（备份）</td><td>—</td><td>停止服务的命令；恢复时若已配置也会先停服</td></tr>
+            <tr><td><code>START_COMMAND</code></td><td class="req">是（备份）</td><td>—</td><td>启动服务的命令；恢复时若配了 <code>STOP_COMMAND</code> 则必填</td></tr>
+            <tr><td><code>SOURCE_DIR</code></td><td class="req">是</td><td>—</td><td>待备份/恢复的源数据目录（相对脚本目录或绝对路径，自动规范化）</td></tr>
+            <tr><td><code>BACKUP_DIR</code></td><td class="req">是</td><td>—</td><td>备份压缩包存放目录（不存在自动创建）。默认不得位于 <code>SOURCE_DIR</code> 内，见 <code>ALLOW_BACKUP_INSIDE_SOURCE</code></td></tr>
+            <tr><td><code>PRE_BACKUP_COMMAND</code></td><td>否</td><td>—</td><td>备份前置钩子：加锁后、停服与打包前执行（如数据库导出、GC）</td></tr>
+            <tr><td><code>PRE_BACKUP_COMMAND_1..10</code></td><td>否</td><td>—</td><td>前置钩子的编号扩展，按 <code>_1</code> 到 <code>_10</code> 升序在 <code>PRE_BACKUP_COMMAND</code> 之后执行</td></tr>
+            <tr><td><code>POST_BACKUP_COMMAND</code></td><td>否</td><td>—</td><td>备份后置钩子：归档校验通过、启服之后、滚动清理之前执行（如收尾清理）</td></tr>
+            <tr><td><code>POST_BACKUP_COMMAND_1..10</code></td><td>否</td><td>—</td><td>后置钩子的编号扩展，规则同前置编号钩子</td></tr>
+            <tr><td><code>PRE_RESTORE_COMMAND</code></td><td>否</td><td>—</td><td>恢复前置钩子：确认之后、停服之前执行（如对在线库做最后一次导出）</td></tr>
+            <tr><td><code>PRE_RESTORE_COMMAND_1..10</code></td><td>否</td><td>—</td><td>恢复前置钩子的编号扩展</td></tr>
+            <tr><td><code>POST_RESTORE_COMMAND</code></td><td>否</td><td>—</td><td>恢复后置钩子：新数据就位、服务启动之后执行（如索引重建、健康检查）</td></tr>
+            <tr><td><code>POST_RESTORE_COMMAND_1..10</code></td><td>否</td><td>—</td><td>恢复后置钩子的编号扩展</td></tr>
+            <tr><td><code>MAX_BACKUPS</code></td><td>否</td><td><code>30</code></td><td>备份包与日志各自保留的最大份数（正整数）</td></tr>
+            <tr><td><code>MAX_PRE_RESTORE_SNAPSHOTS</code></td><td>否</td><td><code>3</code></td><td>恢复前安全快照保留份数（非负整数，<code>0</code> 表示不做快照）</td></tr>
+            <tr><td><code>BACKUP_PREFIX</code></td><td>否</td><td><code>app</code></td><td>备份包、日志文件名前缀，也是锁文件名的一部分（不得含 <code>/</code> 或通配符）</td></tr>
+            <tr><td><code>LOG_DIR</code></td><td>否</td><td><code>./logs/</code></td><td>日志与运行锁目录（不存在自动创建）。默认不得位于 <code>SOURCE_DIR</code> 内</td></tr>
+            <tr><td><code>STAGING_ENABLED</code></td><td>否</td><td><code>0</code></td><td><code>1</code> 启用预同步模式，需要 <code>rsync</code> 和一份源目录大小的额外空间</td></tr>
+            <tr><td><code>STRICT_TAR</code></td><td>否</td><td><code>0</code></td><td><code>1</code> 时 <code>tar</code> 输出任何非忽略级别的消息（如权限不足）都视为失败并丢弃归档</td></tr>
+            <tr><td><code>LOCK_IMPL</code></td><td>否</td><td><code>auto</code></td><td>锁实现：<code>auto</code>（优先 <code>flock</code>，不可用时回退 <code>mkdir</code>）、<code>flock</code>、<code>mkdir</code></td></tr>
+            <tr><td><code>ALLOW_TOP_LEVEL_RESTORE</code></td><td>否</td><td><code>0</code></td><td><code>1</code> 允许恢复到 <code>/opt</code> 这类一级目录；默认拒绝</td></tr>
+            <tr><td><code>ALLOW_BACKUP_INSIDE_SOURCE</code></td><td>否</td><td><code>0</code></td><td><code>1</code> 允许 <code>BACKUP_DIR</code> / <code>LOG_DIR</code> 位于 <code>SOURCE_DIR</code> 内，此时它们会被排除在归档和预同步之外</td></tr>
           </tbody>
         </table>
-      </div>
-    </section>
-
-    <section id="hooks">
-      <h2><span class="num">06</span>钩子说明</h2>
+    </div>
+      <p>压缩速度：GNU tar 会读取 <code>GZIP</code> 环境变量，例如 <code>GZIP=-1 ./backup.sh</code> 以压缩率换取速度（BusyBox tar 不支持）。</p>
+      <h3>钩子说明</h3>
       <ul>
-        <li><strong>执行顺序</strong>（备份模式）：加锁 → 前置钩子 → 停服 → 打包 → 校验 → 启服 → 后置钩子 → 滚动清理。前置钩子位于停服之前，因此需要服务在线的操作（如 <code>mysqldump</code> / <code>pg_dump</code>）可以放在这里。</li>
-        <li><strong>每组最多 11 条命令</strong>：<code>PRE_BACKUP_COMMAND</code> / <code>POST_BACKUP_COMMAND</code> 为基础命令（最先执行），<code>PRE_BACKUP_COMMAND_1</code> 到 <code>_10</code>、<code>POST_BACKUP_COMMAND_1</code> 到 <code>_10</code> 为编号扩展，按序号从小到大依次执行。</li>
+        <li><strong>执行顺序</strong>
+          <ul>
+            <li>备份模式：加锁 → 磁盘空间检查 → 前置钩子 → 停服 → 打包 → 校验 → 启服 → 后置钩子 → 滚动清理。</li>
+            <li>恢复模式：校验归档 → 加锁 → 确认 → 恢复前置钩子 → 停服 → 恢复前快照 → 安全换入 → 启服 → 恢复后置钩子 → 快照清理。</li>
+            <li>备份前置钩子位于停服之前，因此需要服务在线的操作（如 <code>mysqldump</code> / <code>pg_dump</code>）可以放在这里；恢复后置钩子位于启服之后，适合健康检查。</li>
+          </ul></li>
+        <li><strong>每组最多 11 条命令</strong>：<code>PRE_BACKUP_COMMAND</code> / <code>POST_BACKUP_COMMAND</code> 等为基础命令（最先执行），<code>_1</code> 到 <code>_10</code> 为编号扩展，按序号从小到大依次执行。</li>
         <li><strong>空项跳过</strong>：序号项未配置或为空时直接跳过，继续执行后续已配置的命令，不会中断整条钩子链；序号允许不连续（如只配 <code>_1</code> 和 <code>_7</code>）。</li>
-        <li><strong>隔离执行</strong>：每条钩子在独立子 shell 中运行，无法修改脚本内部状态；钩子内的 <code>exit</code> 只结束该条钩子。</li>
-        <li><strong>失败语义</strong>：单条钩子返回非 0 仅记录 <code>[WARN]</code> 与返回码并继续后续命令，<strong>不会</strong>中断备份或钩子链；停服 / 启服命令仍按原有严格策略执行（停服失败会中止）。</li>
-        <li><strong>作用范围</strong>：钩子仅在备份模式生效，恢复模式有自己独立的交互与安全流程，不执行钩子。</li>
-        <li>钩子自身的 stdout / stderr 会按执行顺序追加写入当次备份日志文件。</li>
+        <li><strong>隔离执行</strong>：每条钩子在独立子 shell 中运行，无法修改脚本内部状态；钩子内的 <code>exit</code> 只结束该条钩子。钩子可以引用脚本变量，例如 <code>PRE_BACKUP_COMMAND="dump.sh $SOURCE_DIR"</code>。</li>
+        <li><strong>失败语义</strong>：单条钩子返回非 0 仅记录 <code>[WARN]</code>、返回码与钩子最后 20 行输出并继续后续命令，<strong>不会</strong>中断备份/恢复或钩子链；停服 / 启服命令仍按原有严格策略执行（停服失败会中止）。</li>
+        <li><strong>作用范围</strong>：备份钩子只在备份模式执行，恢复钩子只在恢复模式执行。</li>
+        <li>钩子自身的 stdout / stderr 会按执行顺序追加写入当次运行日志文件。</li>
       </ul>
     </section>
 
     <section id="backup-flow">
-      <h2><span class="num">07</span>备份工作流程</h2>
-      <p>脚本严格按「校验 → 加锁 → 前置钩子 → 停服 → 备份 → 校验 → 启服 → 后置钩子 → 清理」顺序执行，任一步失败走对应兜底分支：</p>
+      <h2><span class="num">06</span>备份工作流程</h2>
       <div class="flow">
         <span class="flow-step hi">校验</span><span class="flow-arrow">→</span>
         <span class="flow-step">加锁</span><span class="flow-arrow">→</span>
+        <span class="flow-step">预检</span><span class="flow-arrow">→</span>
         <span class="flow-step">前置钩子</span><span class="flow-arrow">→</span>
         <span class="flow-step warn">停服</span><span class="flow-arrow">→</span>
         <span class="flow-step hi">打包</span><span class="flow-arrow">→</span>
         <span class="flow-step">校验</span><span class="flow-arrow">→</span>
+        <span class="flow-step">落盘</span><span class="flow-arrow">→</span>
         <span class="flow-step">启服</span><span class="flow-arrow">→</span>
         <span class="flow-step">后置钩子</span><span class="flow-arrow">→</span>
         <span class="flow-step">清理</span>
       </div>
+      <p>脚本严格按「校验 → 加锁 → 预检 → 前置钩子 → 停服 → 打包 → 校验 → 启服 → 后置钩子 → 清理」顺序执行，任一步失败走对应兜底分支：</p>
       <ol>
-        <li><strong>前置校验</strong>：加载配置 → 解析相对路径 → 检查必填项 → 校验 <code>MAX_BACKUPS</code> 为正整数 → 校验源目录存在 → 自动创建备份/日志目录 → 生成运行时间戳。</li>
-        <li><strong>获取锁</strong>：在 <code>LOG_DIR/.{PREFIX}_run.lock</code> 上取 <code>mkdir</code> 锁；已有存活进程持锁则报错退出，失效锁（进程已死）自动清除后重试。</li>
-        <li><strong>前置钩子</strong>：执行 <code>PRE_BACKUP_COMMAND</code>（如已配置）。失败仅告警，不中断。</li>
+        <li><strong>前置校验</strong>：加载配置 → 解析并规范化路径 → 检查必填项 → 校验 <code>MAX_BACKUPS</code>、<code>MAX_PRE_RESTORE_SNAPSHOTS</code>、<code>BACKUP_PREFIX</code> → 校验源目录存在 → 自动创建备份/日志目录 → 检查 <code>BACKUP_DIR</code> / <code>LOG_DIR</code> 是否嵌套在 <code>SOURCE_DIR</code> 内。</li>
+        <li><strong>获取锁</strong>：优先在 <code>LOG_DIR/.{PREFIX}.lock</code> 上取 <code>flock</code>；文件系统不支持时回退到 <code>LOG_DIR/.{PREFIX}_run.lock</code> 目录锁。已有存活进程持锁则报错退出，失效锁自动清除后重试。</li>
+        <li><strong>磁盘空间检查</strong>：用 <code>du</code> / <code>df</code> 对比源目录大小与备份目录剩余空间（预同步模式下再加一份副本大小），不足时告警。</li>
+        <li><strong>前置钩子</strong>：执行 <code>PRE_BACKUP_COMMAND</code> 链。失败仅告警，不中断。</li>
+        <li><strong>（可选）预同步</strong>：<code>STAGING_ENABLED=1</code> 时在服务仍在线的情况下用 <code>rsync -a --delete</code> 把数据镜像到 <code>BACKUP_DIR/.staging/</code>。</li>
         <li><strong>停止服务</strong>：执行 <code>STOP_COMMAND</code> 并校验返回码。失败则尝试启动服务、释放锁后报错退出，不进入备份。</li>
-        <li><strong>数据备份</strong>：<code>tar -zcf</code> 按源目录 basename 打包（保证归档可移植性）。</li>
-        <li><strong>完整性校验</strong>：<code>tar -tzf</code> 验证归档。<code>tar</code> 返回非 0 但校验通过 → 告警并保留；校验失败 → 删除残缺包、启动服务、报错退出，不执行钩子与清理。</li>
+        <li><strong>数据备份</strong>：<code>tar -zcf</code> 按源目录 basename 打包（保证归档可移植性），输出到临时文件 <code>*.part.&lt;pid&gt;</code>。预同步模式下先做最后一次增量同步并<strong>立即启服</strong>，再从副本打包。</li>
+        <li><strong>完整性校验</strong>：对临时文件执行 <code>tar -tzf</code>，记录条目数。<code>tar</code> 返回非 0 但归档可读时：仅含"文件在读取时被修改"之类的非致命消息 → 告警保留；含其他消息（如权限不足）→ 默认告警保留，<code>STRICT_TAR=1</code> 时丢弃归档并失败。校验失败 → 删除临时文件、启服、报错退出，不执行钩子与清理。</li>
+        <li><strong>原子落盘</strong>：校验通过后把临时文件重命名为最终文件名，并生成 <code>.sha256</code> 校验文件。</li>
         <li><strong>启动服务</strong>：执行 <code>START_COMMAND</code>。失败仅输出告警，不影响已生成的备份。</li>
-        <li><strong>后置钩子</strong>：执行 <code>POST_BACKUP_COMMAND</code>（如已配置）。失败仅告警，不中断。</li>
-        <li><strong>滚动清理</strong>：仅备份成功后执行，分别对备份包与日志按 <code>MAX_BACKUPS</code> 保留最新 N 份。</li>
+        <li><strong>后置钩子</strong>：执行 <code>POST_BACKUP_COMMAND</code> 链。失败仅告警，不中断。</li>
+        <li><strong>滚动清理</strong>：仅备份成功后执行，对备份包、日志、恢复前快照分别按各自上限保留最新 N 份。</li>
       </ol>
     </section>
 
     <section id="restore-flow">
-      <h2><span class="num">08</span>恢复工作流程（<code>--restore-latest</code>）</h2>
-      <p>将 <code>BACKUP_DIR</code> 中最新的备份恢复到 <code>SOURCE_DIR</code>。交互式流程；若配置了 <code>STOP_COMMAND</code> / <code>START_COMMAND</code>，会在改数据前停服、结束后启服。</p>
+      <h2><span class="num">07</span>恢复工作流程（<code>--restore-latest</code> / <code>--restore-file</code>）</h2>
       <div class="flow">
         <span class="flow-step hi">校验归档</span><span class="flow-arrow">→</span>
         <span class="flow-step">加锁</span><span class="flow-arrow">→</span>
         <span class="flow-step">确认恢复</span><span class="flow-arrow">→</span>
         <span class="flow-step">选择数据处理</span><span class="flow-arrow">→</span>
+        <span class="flow-step">前置钩子</span><span class="flow-arrow">→</span>
         <span class="flow-step warn">停服</span><span class="flow-arrow">→</span>
         <span class="flow-step hi">安全换入</span><span class="flow-arrow">→</span>
-        <span class="flow-step">启服 / 解锁</span>
+        <span class="flow-step">启服</span><span class="flow-arrow">→</span>
+        <span class="flow-step">后置钩子</span>
       </div>
+      <p>将备份归档恢复到 <code>SOURCE_DIR</code>。交互式流程；若配置了 <code>STOP_COMMAND</code> / <code>START_COMMAND</code>，会在改数据前停服、结束后启服。传入 <code>--yes</code> 可跳过交互。</p>
       <ol>
-        <li><strong>校验归档</strong>：定位最新备份（排除 <code>before_restore</code>），先 <code>tar -tzf</code> 损坏检测——不通过则不锁不停服、直接拒绝。</li>
+        <li><strong>校验归档</strong>：<code>--restore-latest</code> 从新到旧逐个检查归档（跳过 <code>before_restore</code> 快照），取第一份 <code>tar -tzf</code> 可读的归档，损坏的归档会以 <code>[WARN]</code> 报告并跳过；<code>--restore-file</code> 只检查指定文件。随后校验 <code>.sha256</code>（存在时）。以上全部在加锁、停服之前完成。</li>
         <li><strong>获取锁</strong>：防止恢复进行中并发备份。</li>
-        <li><strong>确认恢复</strong>：打印最新备份路径与恢复目标，询问确认。输入 <code>y</code> 或 <code>yes</code> 继续；其他取消（此时尚未停服）。</li>
+        <li><strong>确认恢复</strong>：打印备份路径与恢复目标，询问确认。输入 <code>y</code> 或 <code>yes</code> 继续；其他输入取消并以退出码 <code>3</code> 结束（此时尚未停服）。<code>--yes</code> 跳过此步。</li>
         <li><strong>选择现有数据处理方式</strong>：
           <ul>
             <li><code>1</code> — 直接覆盖现有数据目录（仍走「挪开旧数据 → 写入新数据 → 成功后删旧」的可回滚顺序）。</li>
-            <li><code>2</code> — 先将当前数据备份为 <code>{PREFIX}_backup_before_restore.tar.gz</code>，再覆盖。安全快照使用固定文件名（每次恢复覆盖），<strong>不计入</strong> <code>MAX_BACKUPS</code>。</li>
+            <li><code>2</code> — 先将当前数据备份为 <code>{PREFIX}_backup_before_restore_{时间戳}.tar.gz</code>，再覆盖。快照按 <code>MAX_PRE_RESTORE_SNAPSHOTS</code> 滚动保留（默认 3 份，<code>0</code> 表示不做快照），<strong>不计入</strong> <code>MAX_BACKUPS</code>。<code>--yes</code> 始终采用此选项。</li>
             <li><code>3</code> — 取消。</li>
             <li>输入非 <code>1</code> 非 <code>2</code> 的值均视为 <code>3</code>（取消）。</li>
-          </ul>
-        </li>
+          </ul></li>
+        <li><strong>恢复前置钩子</strong>：执行 <code>PRE_RESTORE_COMMAND</code> 链（停服之前，服务仍在线）。</li>
         <li><strong>停服</strong>（若配置了 <code>STOP_COMMAND</code>；未配置则告警后继续）。</li>
         <li><strong>安全换入</strong>：
           <ul>
+            <li>在 <code>SOURCE_DIR</code> 的<strong>父目录</strong>中创建隐藏临时目录（与目标同一文件系统，保证最后的移动是原子重命名，也不占用 <code>/tmp</code> 空间）；</li>
             <li>解压到临时目录并确认非空；</li>
-            <li>旧 <code>SOURCE_DIR</code> 同文件系统 <code>mv</code> 挪到一侧（<code>{SOURCE_DIR}.pre_restore.$$</code>）；</li>
-            <li>新数据 <code>mv</code> 就位（单顶层目录直接替换；多顶层条目全部移入 <code>SOURCE_DIR</code>）；</li>
+            <li>旧 <code>SOURCE_DIR</code> 重命名挪到一侧（<code>{SOURCE_DIR}.pre_restore.$$</code>）；</li>
+            <li>新数据重命名就位（单顶层目录直接替换；多顶层条目全部移入 <code>SOURCE_DIR</code>）；</li>
             <li>全部成功后才删除临时目录与挪开的旧数据；</li>
             <li>任一步失败：自动把旧数据挪回原位，报错退出（<code>trap</code> 负责启服与解锁）。</li>
-          </ul>
-        </li>
-        <li><strong>启服 / 解锁</strong>：由 <code>EXIT</code> 统一兜底执行。</li>
+          </ul></li>
+        <li><strong>启服 → 恢复后置钩子 → 快照清理</strong>。</li>
       </ol>
-
-      <p>恢复默认读取配置中的 <code>SOURCE_DIR</code> 和 <code>BACKUP_DIR</code>。如需恢复到其他位置：</p>
+      <p>恢复默认读取配置中的 <code>SOURCE_DIR</code> 和 <code>BACKUP_DIR</code>。如需恢复到其他位置或指定归档：</p>
       <pre><code><span class="c"># 通过 CLI 参数（最高优先级；相对路径相对当前工作目录）</span>
 ./backup.sh --restore-latest --target-dir /opt/myapp/data_restored
 
 <span class="c"># 通过系统环境变量</span>
-SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest</code></pre>
+SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
+
+<span class="c"># 恢复指定归档，非交互</span>
+./backup.sh --restore-file /var/backups/app/app_backup_20260101_020000.tar.gz --yes</code></pre>
+      <h3>恢复目标保护</h3>
+      <p>脚本拒绝以下恢复目标，并且<strong>在任何文件系统操作之前</strong>拒绝：</p>
+      <ul>
+        <li>根目录 <code>/</code>；</li>
+        <li>一级目录（如 <code>/opt</code>、<code>/var</code>、<code>/home</code>），除非显式设置 <code>ALLOW_TOP_LEVEL_RESTORE=1</code>；</li>
+        <li>规范化后等于 <code>BACKUP_DIR</code> 或 <code>LOG_DIR</code> 的目录。</li>
+      </ul>
+      <p>路径规范化保证 <code>/opt/app/..</code> 这类写法在判断前已被折叠为 <code>/opt</code>，因此无法绕过保护。</p>
     </section>
 
     <section id="errors">
-      <h2><span class="num">09</span>异常与兜底</h2>
-      <p><code>trap ... EXIT</code> 捕获正常退出、报错退出与中断信号（<code>INT</code> / <code>HUP</code> / <code>TERM</code>）。退出时先尝试启服（若 <code>STOP_COMMAND</code> 曾实际执行），再释放运行锁——任何退出路径都不会把服务留在停止状态，也不会留下被本进程持有的锁。恢复模式未停服时，启服步骤为空操作。</p>
-
-      <h3>分级失败策略（备份模式）</h3>
-      <div class="table-wrap">
+      <h2><span class="num">08</span>异常与兜底</h2>
+      <p><code>trap ... EXIT</code> 捕获正常退出、报错退出与中断信号（<code>HUP</code> / <code>INT</code> / <code>TERM</code>，分别以 129 / 130 / 143 退出）。退出时先清理未完成的临时归档（<code>*.part.&lt;pid&gt;</code>）与解压临时目录，再尝试启服（若 <code>STOP_COMMAND</code> 曾实际执行），最后释放运行锁——任何退出路径都不会把服务留在停止状态、留下半成品归档或持有关锁。</p>
+      <p>所有由脚本执行的命令（停服 / 启服 / 钩子）都会关闭锁文件描述符，因此钩子或启动命令拉起的守护进程不会意外继承锁。</p>
+      <p>分级失败策略（备份模式）：</p>
+    <div class="table-wrap">
         <table>
           <thead><tr><th>场景</th><th>行为</th></tr></thead>
           <tbody>
             <tr><td>已有存活实例持锁</td><td>不执行任何操作；报错退出</td></tr>
+            <tr><td><code>BACKUP_DIR</code> / <code>LOG_DIR</code> 位于 <code>SOURCE_DIR</code> 内且未显式放行</td><td>不执行任何操作；报错退出</td></tr>
             <tr><td>停服失败</td><td>不执行备份；尝试启服；释放锁；报错退出</td></tr>
-            <tr><td>打包 / 校验失败</td><td>删除残缺包；启服；释放锁；报错退出；不执行清理</td></tr>
+            <tr><td>打包/校验失败</td><td>删除临时文件；启服；释放锁；报错退出；不执行清理</td></tr>
+            <tr><td><code>tar</code> 非致命告警</td><td>归档保留并告警；<code>STRICT_TAR=1</code> 时视为失败</td></tr>
             <tr><td>启服失败</td><td>仅输出告警；备份已生效；脚本正常结束</td></tr>
-            <tr><td>前置 / 后置钩子失败</td><td>仅记录 <code>[WARN]</code> 与返回码；继续主流程</td></tr>
+            <tr><td>前置/后置钩子失败</td><td>仅记录 <code>[WARN]</code>、返回码与钩子输出；继续主流程</td></tr>
             <tr><td>清理失败</td><td>不影响主流程；记录告警日志</td></tr>
+            <tr><td>运行中被信号中断</td><td>删除临时文件；启服；释放锁；以信号对应退出码退出</td></tr>
           </tbody>
         </table>
-      </div>
-
-      <h3>分级失败策略（恢复模式）</h3>
-      <div class="table-wrap">
+    </div>
+      <p>分级失败策略（恢复模式）：</p>
+    <div class="table-wrap">
         <table>
           <thead><tr><th>场景</th><th>行为</th></tr></thead>
           <tbody>
-            <tr><td>归档损坏</td><td>停服前拒绝；不碰现有数据</td></tr>
+            <tr><td>没有任何可读归档</td><td>停服前拒绝；不碰现有数据</td></tr>
+            <tr><td>校验和不匹配</td><td>停服前拒绝；不碰现有数据</td></tr>
+            <tr><td>恢复目标为根目录 / 一级目录</td><td>停服前拒绝；不碰现有数据</td></tr>
             <tr><td>停服失败</td><td>不改数据；尝试启服；解锁；报错退出</td></tr>
             <tr><td>挪开旧数据失败</td><td>保留旧数据原位；解压临时目录清理；报错退出</td></tr>
             <tr><td>新数据就位失败</td><td>旧数据自动挪回；报错退出；启服</td></tr>
           </tbody>
         </table>
-      </div>
+    </div>
     </section>
 
     <section id="cleanup">
-      <h2><span class="num">10</span>滚动清理</h2>
+      <h2><span class="num">09</span>滚动清理</h2>
       <ul>
-        <li><strong>匹配规则</strong>：备份包匹配 <code>{PREFIX}_backup_*.tar.gz</code>，日志匹配 <code>{PREFIX}_backup_*.log</code>。文件名含 <code>before_restore</code> 的文件被排除，恢复安全快照不会被清理或计入上限。</li>
+        <li><strong>匹配规则</strong>：备份包匹配 <code>{PREFIX}_backup_*.tar.gz</code>，日志匹配 <code>{PREFIX}_backup_*.log</code>，恢复前快照匹配 <code>{PREFIX}_backup_*.before_restore_*.tar.gz</code>，三类分别按各自上限保留。</li>
         <li><strong>排序规则</strong>：按文件名字典序倒序排列（文件名含时间戳，字典序等同于时间序），不依赖文件 mtime。</li>
-        <li><strong>执行时机</strong>：仅备份成功后执行，避免备份失败时误删历史可用备份。</li>
+        <li><strong>执行时机</strong>：仅备份（或恢复）成功后执行，避免失败时误删历史可用备份。</li>
+        <li><strong>不可读归档</strong>：无法通过 <code>tar -tzf</code> 的归档<strong>不计数、不自动删除</strong>，每次清理都会以 <code>[WARN]</code> 提示手工处理。这样半成品永远不会把有效备份挤出保留窗口。</li>
       </ul>
     </section>
 
     <section id="logs">
-      <h2><span class="num">11</span>日志</h2>
+      <h2><span class="num">10</span>日志</h2>
       <ul>
         <li><strong>每轮备份一个独立日志文件</strong>：文件名与备份包一一对应（<code>{PREFIX}_backup_{YYYYMMDD_HHMMSS}.log</code>），共用同一时间戳。注册为 cron 每天执行时，每天写入的是<strong>当天新建的日志文件</strong>，不会追加到同一个文件。</li>
-        <li><strong>恢复模式日志固定</strong>：写入 <code>{PREFIX}_restore.log</code>，每次恢复<strong>清空重写</strong>，不滚动、不累计。</li>
-        <li><strong>写入方式</strong>：所有输出通过 <code>tee</code> 同时写入终端（cron 下为 cron 邮件 / stdout）与日志文件；关键节点（停服、备份完成、启服、清理完成）同步终端提示。</li>
-        <li><strong>数量上限</strong>：备份日志与备份包共享 <code>MAX_BACKUPS</code> 保留上限（默认 30 份），按文件名字典序倒序保留最新 N 份，超出的自动删除。</li>
-        <li><strong>没有按大小的上限</strong>：轮转只看份数，不看单个日志体积。正常情况下单份日志很小（仅关键节点 + tar 告警）；如钩子输出量极大，需自行在钩子内控制输出。</li>
-        <li>错误信息统一携带 <code>[ERROR]</code> 标识与返回码；钩子失败携带 <code>[WARN]</code> 与返回码。</li>
+        <li><strong>恢复日志按次命名</strong>：<code>{PREFIX}_restore_{YYYYMMDD_HHMMSS}.log</code>，不再被下一次恢复清空，便于追溯恢复历史。</li>
+        <li><strong>写入方式</strong>：每条日志先写入日志文件，再输出到终端：<code>INFO</code> 走 stdout，<code>WARN</code> / <code>ERROR</code> 走 stderr，便于 cron 分别收集。</li>
+        <li><strong>内容</strong>：包含源目录、归档路径、归档条目数与大小、总耗时；<code>tar</code>、停服 / 启服命令和钩子的输出也会追加到日志。</li>
+        <li><strong>数量上限</strong>：备份日志与备份包各自按 <code>MAX_BACKUPS</code> 保留（默认 30 份），恢复前快照按 <code>MAX_PRE_RESTORE_SNAPSHOTS</code> 保留。</li>
+        <li><strong>没有按大小的上限</strong>：轮转只看份数，不看单个日志体积。如钩子输出量极大，需自行在钩子内控制输出。</li>
       </ul>
     </section>
 
     <section id="examples">
-      <h2><span class="num">12</span>使用示例</h2>
-
-      <h3>运行时覆写参数（不改 <code>.env</code>）</h3>
+      <h2><span class="num">11</span>使用示例</h2>
+      <h3><strong>运行时覆写参数</strong>（不改 <code>.env</code>）</h3>
       <pre><code>MAX_BACKUPS=10 BACKUP_PREFIX=db ./backup.sh</code></pre>
-
-      <h3>配置钩子（<code>.env</code> 中，多步前置导出 + 编号扩展）</h3>
+      <h3><strong>配置钩子</strong>（<code>.env</code> 中，多步前置导出 + 编号扩展）</h3>
       <pre><code>PRE_BACKUP_COMMAND="mysqldump --single-transaction mydb &gt; /var/tmp/mydb.sql"
 PRE_BACKUP_COMMAND_1="tar -zcf /var/tmp/mydb.sql.tar.gz -C /var/tmp mydb.sql"
 PRE_BACKUP_COMMAND_2="rm -f /var/tmp/mydb.sql"
 POST_BACKUP_COMMAND="rm -rf /var/tmp/cache"
 POST_BACKUP_COMMAND_1="find /var/tmp -name '*.tmp' -mtime +7 -delete"</code></pre>
-
-      <h3>查看最新日志</h3>
+      <h3><strong>配置恢复钩子</strong>（<code>.env</code> 中）</h3>
+      <pre><code>PRE_RESTORE_COMMAND="mysqldump --single-transaction mydb &gt; /var/tmp/mydb_before_restore.sql"
+POST_RESTORE_COMMAND="curl -fsS http://127.0.0.1:8080/health || exit 1"</code></pre>
+      <h3><strong>缩短停服窗口</strong>（大目录）</h3>
+      <pre><code>STAGING_ENABLED=1 ./backup.sh</code></pre>
+      <h3><strong>定期恢复演练</strong>（恢复到临时目录并校验，不影响线上数据）</h3>
+      <pre><code>./backup.sh --restore-latest --target-dir /var/tmp/restore_drill --yes \
+  &amp;&amp; diff -r /opt/myapp/data /var/tmp/restore_drill</code></pre>
+      <h3><strong>校验所有归档可完整读取</strong></h3>
+      <pre><code>./backup.sh --verify-all</code></pre>
+      <h3><strong>查看最新日志</strong></h3>
       <pre><code>ls -t logs/*.log | head -1 | xargs less</code></pre>
+    </section>
 
-      <h3>交互式恢复最新备份</h3>
-      <pre><code>./backup.sh --restore-latest</code></pre>
+    <section id="dev">
+      <h2><span class="num">12</span>开发与测试</h2>
+      <pre><code>make check   <span class="c"># shellcheck + 端到端测试</span>
+make test    <span class="c"># 仅端到端测试（sh tests/run_tests.sh，无需安装任何框架）</span></code></pre>
+      <p>测试在临时目录中运行脚本的私有副本（不会读取仓库里的 <code>.env</code>），覆盖：备份与校验和、恢复（覆盖 / 先快照 / 取消 / 指定归档 / 多条目归档 / 单文件归档 / 相对路径）、回退到上一份可读归档、校验和不匹配拒绝、根目录与一级目录保护、<code>..</code> 路径折叠、<code>BACKUP_DIR</code> 嵌套检查与排除、保留策略（含不可读归档不计数）、<code>flock</code> 与 <code>mkdir</code> 两种锁、<code>.env</code> 优先级与失败即终止、钩子链顺序 / 失败告警 / 输出回显、恢复钩子、信号中断清理、<code>STAGING_ENABLED</code>、参数校验与退出码。</p>
     </section>
 
     <section id="compat">
       <h2><span class="num">13</span>兼容性</h2>
       <ul>
-        <li><strong>语法</strong>：仅使用 POSIX 标准（<code>[ ]</code> 判断、<code>.</code> 加载、无数组 / 关联数组 / bash 字符串截取）。</li>
-        <li><strong>命令</strong>：<code>date +%Y%m%d_%H%M%S</code>、<code>tar -zcf</code>/<code>-zxf</code> 搭配 <code>-C</code>、<code>ls</code> + <code>sort</code>、<code>mkdir</code> 锁，均使用标准参数。</li>
-        <li>
-          <strong>测试覆盖</strong>：已通过 <code>sh</code> 与 <code>bash</code> 语法校验，并覆盖备份成功、配置缺失、停服失败（含尝试启服）、打包 / 校验失败、滚动清理、环境变量覆写、默认值、参数校验、源目录缺失、根目录恢复拒绝、相对路径跨 CWD、并发锁阻断与失效锁恢复、<code>STOP_COMMAND</code> 无 <code>START_COMMAND</code> 拒绝恢复、前后置钩子链执行（编号扩展、空项跳过、序号不连续）、钩子失败不中断备份与钩子链（含钩子内 <code>exit</code> 的子 shell 隔离）、5 个旧短名别名（<code>STOP_CMD</code> / <code>START_CMD</code> / <code>SRC_DIR</code> / <code>PRE_BACKUP_CMD</code> / <code>POST_BACKUP_CMD</code>）兼容；以及恢复全流程（覆盖、先备份再恢复、取消、目标目录、环境变量覆盖、无备份归档、非 1/2 默认取消、损坏归档拒收、多顶层条目归档、空格路径）。
-        </li>
+        <li>语法：POSIX <code>sh</code>，另使用 <code>local</code>（dash / BusyBox ash / bash / ksh / zsh 均支持）。</li>
+        <li>命令：<code>tar -zcf</code>/<code>-zxf</code>/<code>-tzf</code> 搭配 <code>-C</code>、<code>mktemp</code>、<code>flock</code>（可选，缺失时自动回退 <code>mkdir</code> 锁）、<code>rsync</code>（仅 <code>STAGING_ENABLED=1</code> 时需要）、<code>sha256sum</code> 或 <code>shasum -a 256</code>（可选，缺失时跳过校验和）。</li>
+        <li><code>tar --exclude</code> 仅在 <code>ALLOW_BACKUP_INSIDE_SOURCE=1</code> 时使用（GNU tar 与 BusyBox tar 均支持）。</li>
+        <li>已在 dash、bash 与 BusyBox ash 下通过全部端到端测试。</li>
       </ul>
     </section>
 
     <section id="faq">
       <h2><span class="num">14</span>常见问题</h2>
-      <div class="faq">
-        <details open>
-          <summary>报错 "missing required config"，怎么处理？</summary>
+      <ul>
+        <details>
+          <summary>报错 &quot;missing required config&quot;</summary>
           <div class="a"><code>.env</code> 中有必填变量留空，按提示补齐。</div>
         </details>
         <details>
-          <summary>cron 日志文件太多 / 太大？</summary>
+          <summary>报错 &quot;failed to load .env&quot;</summary>
+          <div class="a"><code>.env</code> 中有语法错误或某个命令返回非 0。<code>.env</code> 是被 shell 直接执行的，请检查其中的引号、<code>$(...)</code> 和命令。</div>
+        </details>
+        <details>
+          <summary>报错 &quot;inside SOURCE_DIR and would be archived on every run&quot;</summary>
+          <div class="a"><code>BACKUP_DIR</code> 或 <code>LOG_DIR</code> 位于 <code>SOURCE_DIR</code> 内，每份归档都会包含之前所有归档。把目录移出去，或设置 <code>ALLOW_BACKUP_INSIDE_SOURCE=1</code> 让脚本自动排除它们。</div>
+        </details>
+        <details>
+          <summary>报错 &quot;refusing to restore into top-level directory&quot;</summary>
+          <div class="a">恢复目标规范化后是一级目录（如 <code>/opt</code>）。检查 <code>SOURCE_DIR</code> 是否漏写了子目录；确需恢复到一级目录时设置 <code>ALLOW_TOP_LEVEL_RESTORE=1</code>。</div>
+        </details>
+        <details>
+          <summary>cron 日志文件太多/太大</summary>
           <div class="a">备份日志按 <code>MAX_BACKUPS</code>（默认 30 份）滚动删除，无需手动清理；如需保留更多天数，调大该值即可。没有按大小的轮转，钩子内请控制输出量。</div>
         </details>
         <details>
-          <summary>钩子没有生效？</summary>
-          <div class="a">钩子仅在备份模式执行（恢复模式不执行）；确认 <code>.env</code> 变量名拼写为 <code>PRE_BACKUP_COMMAND</code> / <code>POST_BACKUP_COMMAND</code>（编号扩展为 <code>..._1</code> 到 <code>..._10</code>），且未被系统环境变量中的同值覆盖。</div>
+          <summary>钩子没有生效</summary>
+          <div class="a">确认变量名拼写（<code>PRE_BACKUP_COMMAND</code> / <code>POST_BACKUP_COMMAND</code> / <code>PRE_RESTORE_COMMAND</code> / <code>POST_RESTORE_COMMAND</code>，编号扩展为 <code>..._1</code> 到 <code>..._10</code>），并且使用对应模式的钩子（备份钩子不会在恢复模式执行，反之亦然）。</div>
         </details>
         <details>
-          <summary>钩子中途一条失败，后面的还执行吗？</summary>
+          <summary>钩子中途一条失败，后面的还执行吗</summary>
           <div class="a">执行。失败仅记录 <code>[WARN]</code>，链中后续命令与主流程都继续；空项同样只跳过自身。</div>
         </details>
         <details>
-          <summary>钩子失败会导致备份失败吗？</summary>
-          <div class="a">不会。钩子失败仅记录 <code>[WARN]</code> 并继续；只有停服 / 打包 / 校验失败才会中止备份。</div>
+          <summary>钩子失败导致备份失败了吗</summary>
+          <div class="a">没有。钩子失败仅记录 <code>[WARN]</code> 并继续；只有停服 / 打包 / 校验失败才会中止备份。</div>
         </details>
         <details>
-          <summary>报错 "source directory does not exist"？</summary>
-          <div class="a"><code>SOURCE_DIR</code> 路径不存在或不是目录（相对路径以脚本目录为基准）。</div>
+          <summary>日志中出现 &quot;skipping unreadable archive in retention&quot;</summary>
+          <div class="a">备份目录里有一份无法读取的归档（通常是磁盘写满或进程被 <code>kill -9</code> 后残留）。脚本不会把它当作有效备份，也不会自动删除；确认后手工删除即可。</div>
         </details>
         <details>
-          <summary>报错 "MAX_BACKUPS must be a positive integer"？</summary>
+          <summary>日志中出现 &quot;tar exited with code 1 and reported N non-trivial message(s)&quot;</summary>
+          <div class="a">归档可读，但 <code>tar</code> 报告了权限不足之类的消息，部分文件可能没有进入归档。查看当次日志确认；若需要严格保证完整，设置 <code>STRICT_TAR=1</code>。</div>
+        </details>
+        <details>
+          <summary>报错 &quot;source directory does not exist&quot;</summary>
+          <div class="a"><code>SOURCE_DIR</code> 路径不存在或不是目录（相对路径以脚本目录为基准，<code>..</code> 会被折叠）。</div>
+        </details>
+        <details>
+          <summary>报错 &quot;MAX_BACKUPS must be a positive integer&quot;</summary>
           <div class="a"><code>MAX_BACKUPS</code> 必须为 ≥ 1 的整数。</div>
         </details>
         <details>
-          <summary>报错 "backup directory does not exist"（恢复）？</summary>
+          <summary>报错 &quot;backup directory does not exist&quot;</summary>
           <div class="a"><code>BACKUP_DIR</code> 中需已有备份归档。</div>
         </details>
         <details>
-          <summary>报错 "another instance is already running"？</summary>
-          <div class="a">已有备份 / 恢复在执行；等待结束或确认进程已死后重跑（失效锁会被自动清除）。</div>
+          <summary>报错 &quot;another instance is already running&quot;</summary>
+          <div class="a">已有备份/恢复在执行；等待结束或确认进程已死后重跑。使用 <code>mkdir</code> 锁回退方案时，极端情况下 PID 可能被无关进程复用，此时需手工删除 <code>LOG_DIR/.{PREFIX}_run.lock</code>。</div>
         </details>
         <details>
-          <summary>报错 "backup archive is corrupt or unreadable"？</summary>
-          <div class="a">最新归档损坏，恢复已在停服前中止；请换更早的归档或重新备份。</div>
+          <summary>报错 &quot;checksum mismatch, refusing to restore&quot;</summary>
+          <div class="a">归档内容与 <code>.sha256</code> 不一致（传输损坏、被修改等）。用 <code>--verify-all</code> 找出所有损坏归档，换一份完好的归档恢复。</div>
         </details>
         <details>
-          <summary>报错 "STOP_COMMAND is set but START_COMMAND is empty"？</summary>
+          <summary>报错 &quot;no readable backup archive found&quot;</summary>
+          <div class="a">目录中没有一份归档能通过 <code>tar -tzf</code>，日志中列出了每份被跳过的归档及原因。</div>
+        </details>
+        <details>
+          <summary>报错 &quot;STOP_COMMAND is set but START_COMMAND is empty&quot;</summary>
           <div class="a">恢复前要停服就必须同时能启服，补齐 <code>START_COMMAND</code>。</div>
         </details>
         <details>
-          <summary>备份 / 日志目录不存在？</summary>
+          <summary>备份/日志目录不存在</summary>
           <div class="a">脚本会自动递归创建，无需手动建立。</div>
         </details>
         <details>
-          <summary>首次运行表现？</summary>
-          <div class="a">正常生成备份与日志，无历史时跳过清理。</div>
+          <summary>首次运行</summary>
+          <div class="a">正常生成备份、校验和与日志，无历史时跳过清理。</div>
         </details>
         <details>
-          <summary>启服告警但备份成功？</summary>
-          <div class="a">检查 <code>START_COMMAND</code> 是否正确；归档已生成且通过 <code>tar -tzf</code> 校验。</div>
+          <summary>启服告警但备份成功</summary>
+          <div class="a">检查 <code>START_COMMAND</code> 是否正确；归档已生成且通过校验。</div>
         </details>
         <details>
-          <summary>恢复被取消？</summary>
-          <div class="a">重新运行，在确认提示输入 <code>y</code>/<code>yes</code>，在操作提示输入 <code>1</code> 或 <code>2</code>。</div>
+          <summary>恢复被取消</summary>
+          <div class="a">重新运行，在确认提示输入 <code>y</code>/<code>yes</code>，在操作提示输入 <code>1</code> 或 <code>2</code>；或加 <code>--yes</code> 非交互执行。</div>
         </details>
         <details>
-          <summary>cron 日志位置不对？</summary>
+          <summary>cron 日志位置不对</summary>
           <div class="a">确认 <code>.env</code> 中路径；相对路径已锚定脚本目录，不应再依赖 cron 的 HOME。</div>
         </details>
-      </div>
+      </ul>
     </section>
 
   </main>
