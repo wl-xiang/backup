@@ -172,13 +172,16 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 # Registry of all recognized configuration variables. Deprecated short names
 # are listed in ALIASES and mapped to the full names below.
+HOOK_MAX=10
 CONFIG_VARS="STOP_COMMAND START_COMMAND SOURCE_DIR BACKUP_DIR MAX_BACKUPS BACKUP_PREFIX LOG_DIR \
 PRE_BACKUP_COMMAND POST_BACKUP_COMMAND PRE_RESTORE_COMMAND POST_RESTORE_COMMAND \
 MAX_PRE_RESTORE_SNAPSHOTS STAGING_ENABLED STRICT_TAR LOCK_IMPL \
 ALLOW_TOP_LEVEL_RESTORE ALLOW_BACKUP_INSIDE_SOURCE"
-for _n in 1 2 3 4 5 6 7 8 9 10; do
+_n=1
+while [ "$_n" -le "$HOOK_MAX" ]; do
     CONFIG_VARS="$CONFIG_VARS PRE_BACKUP_COMMAND_${_n} POST_BACKUP_COMMAND_${_n} \
 PRE_RESTORE_COMMAND_${_n} POST_RESTORE_COMMAND_${_n}"
+    _n=$((_n + 1))
 done
 unset _n
 ALIASES="STOP_COMMAND:STOP_CMD START_COMMAND:START_CMD SOURCE_DIR:SRC_DIR \
@@ -340,6 +343,23 @@ ensure_dir() {
     mkdir -p "$1" 2>/dev/null || die "cannot create $2: $1"
 }
 
+# unique_timestamp: print a timestamp that does not collide with any existing
+# archive/log name. Runs are serialized by the lock, so two runs started in the
+# same second would otherwise overwrite each other's archive and log.
+unique_timestamp() {
+    local base ts n=1
+    base=$(date +%Y%m%d_%H%M%S)
+    ts="$base"
+    while [ -e "$BACKUP_DIR/${BACKUP_PREFIX}_backup_${ts}.tar.gz" ] \
+        || [ -e "$LOG_DIR/${BACKUP_PREFIX}_backup_${ts}.log" ] \
+        || [ -e "$BACKUP_DIR/${BACKUP_PREFIX}_backup_before_restore_${ts}.tar.gz" ] \
+        || [ -e "$LOG_DIR/${BACKUP_PREFIX}_restore_${ts}.log" ]; do
+        n=$((n + 1))
+        ts="${base}_${n}"
+    done
+    printf '%s' "$ts"
+}
+
 # check_prefix: the prefix is used as a file name and as a glob prefix.
 check_prefix() {
     case "$BACKUP_PREFIX" in
@@ -372,7 +392,12 @@ run_hook() {
         fi
         rm -f "$out"
     else
-        ( eval "$cmd" ) >/dev/null 2>&1 9>&-
+        # No temp file available: at least keep the hook output visible.
+        if [ -n "${LOG_FILE:-}" ] && [ -f "$LOG_FILE" ]; then
+            ( eval "$cmd" ) >>"$LOG_FILE" 2>&1 9>&-
+        else
+            ( eval "$cmd" ) 9>&-
+        fi
         rc=$?
         [ "$rc" -eq 0 ] || log_warn "hook ${name} failed (exit code: ${rc}); continuing"
     fi
@@ -388,7 +413,7 @@ run_hook_chain() {
     local label="$1" base="$2" n=1 cmd
     eval "cmd=\${${base}:-}"
     run_hook "$label" "$cmd"
-    while [ "$n" -le 10 ]; do
+    while [ "$n" -le "$HOOK_MAX" ]; do
         eval "cmd=\${${base}_${n}:-}"
         run_hook "${label}_${n}" "$cmd"
         n=$((n + 1))
@@ -396,14 +421,30 @@ run_hook_chain() {
     return 0
 }
 
-# Run STOP_COMMAND / START_COMMAND. Output goes to the log file; the lock
+# Run STOP_COMMAND / START_COMMAND. Output goes to the log file; on failure
+# the last lines are echoed to the terminal like a failed hook. The lock
 # descriptor is closed so a service started here does not inherit the lock.
 run_service_command() {
-    if [ -n "${LOG_FILE:-}" ]; then
-        eval "$1" >>"$LOG_FILE" 2>&1 9>&-
+    local rc=0 out
+    out=$(mktemp 2>/dev/null)
+    if [ -n "$out" ]; then
+        ( eval "$1" ) >"$out" 2>&1 9>&-
+        rc=$?
+        if [ -n "${LOG_FILE:-}" ] && [ -f "$LOG_FILE" ]; then
+            cat "$out" >>"$LOG_FILE" 2>/dev/null
+        fi
+        if [ "$rc" -ne 0 ]; then
+            tail -n 20 "$out" 2>/dev/null | while IFS= read -r line; do printf '    %s\n' "$line" >&2; done
+        fi
+        rm -f "$out"
+    elif [ -n "${LOG_FILE:-}" ]; then
+        ( eval "$1" ) >>"$LOG_FILE" 2>&1 9>&-
+        rc=$?
     else
-        eval "$1" >/dev/null 2>&1 9>&-
+        ( eval "$1" ) >/dev/null 2>&1 9>&-
+        rc=$?
     fi
+    return "$rc"
 }
 
 # ----------------------------------------------------------------------------
@@ -432,11 +473,19 @@ sha256_of() {
 # write_checksum FILE: write FILE.sha256 ("<hash>  <basename>") when a sha256
 # tool is available; otherwise log that no checksum was written.
 write_checksum() {
-    local hash
+    local hash tmp
     [ -n "$SHA_TOOL" ] || { log_info "no sha256 tool available; skipping checksum for $(basename "$1")"; return 0; }
     hash=$(sha256_of "$1")
     [ -n "$hash" ] || { log_warn "could not compute checksum for $1"; return 0; }
-    printf '%s  %s\n' "$hash" "$(basename "$1")" >"$1.sha256" || log_warn "could not write $1.sha256"
+    # Write to a temp file and rename, so an interrupted run never leaves a
+    # half-written sidecar that would look like a corrupted archive.
+    tmp="$1.sha256.tmp.$$"
+    if printf '%s  %s\n' "$hash" "$(basename "$1")" >"$tmp"; then
+        mv -f "$tmp" "$1.sha256" || { rm -f "$tmp" 2>/dev/null; log_warn "could not write $1.sha256"; }
+    else
+        rm -f "$tmp" 2>/dev/null
+        log_warn "could not write $1.sha256"
+    fi
 }
 
 # check_checksum FILE [quiet]: fail on a mismatch. A missing sidecar is not an
@@ -477,7 +526,7 @@ LOCK_FILE=""
 LOCK_FD=9
 
 acquire_lock() {
-    local opid moved_pid stale
+    local opid moved_pid stale _flock_rc
     LOCK_DIR="$LOG_DIR/.${BACKUP_PREFIX}_run.lock"
     # shellcheck disable=SC2034  # used through eval below
     LOCK_FILE="$LOG_DIR/.${BACKUP_PREFIX}.lock"
@@ -517,7 +566,6 @@ acquire_lock() {
     elif [ "$LOCK_IMPL" = flock ]; then
         die "LOCK_IMPL=flock requested but flock is not available"
     fi
-    unset _flock_rc
 
     if mkdir "$LOCK_DIR" 2>/dev/null; then
         printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null
@@ -572,6 +620,8 @@ START_ATTEMPTED=0
 STOP_ATTEMPTED=0
 BACKUP_TMP=""
 RESTORE_TMP=""
+OLD_SIDE=""
+STAGING_DIR=""
 
 # Safety net: ensure the service is (re)started on any exit, but only if a
 # stop was actually attempted and a start command is configured. Idempotent.
@@ -604,10 +654,27 @@ stop_service() {
 }
 
 on_exit() {
-    # Remove a partially written archive / extraction directory so that an
-    # interrupted run never leaves something that looks like a valid backup.
+    # Remove a partially written archive / extraction directory / staging copy
+    # so that an interrupted run never leaves something that looks like a
+    # valid backup.
     [ -z "$BACKUP_TMP" ] || rm -f "$BACKUP_TMP" 2>/dev/null
     [ -z "$RESTORE_TMP" ] || rm -rf "$RESTORE_TMP" 2>/dev/null
+    if [ -n "$STAGING_DIR" ]; then
+        rm -rf "$STAGING_DIR" 2>/dev/null
+        rmdir "$(dirname "$STAGING_DIR")" 2>/dev/null || true
+    fi
+    # A restore interrupted between moving the old data aside and finishing
+    # the swap would otherwise leave SOURCE_DIR missing and the original data
+    # in an unreferenced *.pre_restore.* directory. Put it back when the
+    # target is absent; never delete it.
+    if [ -n "$OLD_SIDE" ] && [ -e "$OLD_SIDE" ]; then
+        if [ ! -e "$SOURCE_DIR" ] && [ ! -L "$SOURCE_DIR" ] \
+            && mv "$OLD_SIDE" "$SOURCE_DIR" 2>/dev/null; then
+            log_warn "restore interrupted; previous data moved back to $SOURCE_DIR"
+        else
+            log_error "restore interrupted; previous data left at: $OLD_SIDE (move it back manually)"
+        fi
+    fi
     ensure_service_started
     release_lock
 }
@@ -671,18 +738,20 @@ tar_exclude_args() {
 create_archive() {
     local src="$1" out="$2"
     shift 2
-    tar -zcf "$out" "$@" -C "$(dirname "$src")" "$(basename "$src")" 2>>"${LOG_FILE:-/dev/null}"
+    # 9>&-: a long-running tar must not inherit the lock file descriptor, or it
+    # would keep the lock alive if this script is killed with SIGKILL.
+    tar -zcf "$out" "$@" -C "$(dirname "$src")" "$(basename "$src")" 2>>"${LOG_FILE:-/dev/null}" 9>&-
 }
 
 # is_archive_readable FILE: tar can list the archive (gzip stream + headers OK).
 is_archive_readable() {
-    tar -tzf "$1" >/dev/null 2>&1
+    tar -tzf "$1" >/dev/null 2>&1 9>&-
 }
 
 # list_archive FILE: list the archive to stdout and return tar's exit status
 # (unlike `tar -tzf | wc -l`, which would return wc's status).
 list_archive() {
-    tar -tzf "$1" 2>>"${LOG_FILE:-/dev/null}"
+    tar -tzf "$1" 2>>"${LOG_FILE:-/dev/null}" 9>&-
 }
 
 # Messages tar may print for conditions that do not invalidate an archive.
@@ -737,7 +806,11 @@ $list"
     printf '%s' "$list" >"$list_file"
     while IFS= read -r f; do
         [ -n "$f" ] || continue
-        if [ "$verify" = 1 ] && ! is_archive_readable "$f"; then
+        # A sidecar is only written after the archive passed the integrity
+        # check, so archives with a sidecar skip the expensive full read here
+        # (decompressing every archive on every run). Archives without one -
+        # e.g. leftovers from a killed run - are still verified.
+        if [ "$verify" = 1 ] && [ ! -f "$f.sha256" ] && ! is_archive_readable "$f"; then
             log_warn "skipping unreadable archive in retention (delete it manually): $f"
             continue
         fi
@@ -755,12 +828,20 @@ rsync_staging() {
     set -- -a --delete
     [ -z "$_rel_backup" ] || set -- "$@" "--exclude=/$_rel_backup"
     [ -z "$_rel_log" ] || set -- "$@" "--exclude=/$_rel_log"
-    rsync "$@" "$SOURCE_DIR/" "$STAGING_DIR/"
+    rsync "$@" "$SOURCE_DIR/" "$STAGING_DIR/" 9>&-
 }
 
 # ----------------------------------------------------------------------------
 # Backup mode
 # ----------------------------------------------------------------------------
+
+# Abort a backup: drop any partial archive, restart the service and exit.
+fail_backup() {
+    [ -z "$BACKUP_TMP" ] || rm -f "$BACKUP_TMP" 2>/dev/null
+    BACKUP_TMP=""
+    ensure_service_started
+    exit 1
+}
 
 backup_mode() {
     local ts file part logf src bn rc nerr start lst entries size start_epoch elapsed
@@ -779,15 +860,16 @@ backup_mode() {
         command -v rsync >/dev/null 2>&1 || die "STAGING_ENABLED=1 requires rsync in PATH"
     fi
 
-    ts=$(date +%Y%m%d_%H%M%S)
+    # Prevent concurrent runs (two crons / manual + cron) from clashing.
+    acquire_lock
+    start_epoch=$(date +%s)
+    # Pick the timestamp after taking the lock so two runs in the same second
+    # still get distinct archive / log names.
+    ts=$(unique_timestamp)
     file="$BACKUP_DIR/${BACKUP_PREFIX}_backup_${ts}.tar.gz"
     part="$file.part.$$"
     logf="$LOG_DIR/${BACKUP_PREFIX}_backup_${ts}.log"
     LOG_FILE="$logf"
-
-    # Prevent concurrent runs (two crons / manual + cron) from clashing.
-    acquire_lock
-    start_epoch=$(date +%s)
     log_info "backup run started (timestamp: $ts)"
     log_info "source      : $SOURCE_DIR"
     log_info "archive     : $file"
@@ -817,8 +899,7 @@ backup_mode() {
         log_info "final sync to staging (service stopped)"
         if ! rsync_staging >>"$LOG_FILE" 2>&1; then
             log_error "rsync final sync to staging failed"
-            ensure_service_started
-            exit 1
+            fail_backup
         fi
         ensure_service_started
     fi
@@ -843,10 +924,7 @@ backup_mode() {
             nerr=$(count_tar_messages "$start")
             if [ "$nerr" -gt 0 ] && [ "$STRICT_TAR" = 1 ]; then
                 log_error "tar exited with code $rc and reported $nerr non-trivial message(s); discarding archive (STRICT_TAR=1). See $LOG_FILE"
-                rm -f "$part"
-                BACKUP_TMP=""
-                ensure_service_started
-                exit 1
+                fail_backup
             fi
             if [ "$nerr" -gt 0 ]; then
                 log_warn "tar exited with code $rc and reported $nerr non-trivial message(s); archive verified OK and is kept (set STRICT_TAR=1 to discard it). See $LOG_FILE"
@@ -855,15 +933,12 @@ backup_mode() {
             fi
         else
             log_error "tar archive failed (exit code: $rc). See $LOG_FILE"
-            rm -f "$part"
-            BACKUP_TMP=""
-            ensure_service_started
-            exit 1
+            fail_backup
         fi
     fi
 
     # Step 3: integrity check - never report success on an unreadable archive.
-    [ -f "$part" ] || { log_error "archive was not created: $file"; ensure_service_started; exit 1; }
+    [ -f "$part" ] || { log_error "archive was not created: $file"; fail_backup; }
     lst=$(mktemp "$LOG_DIR/.verify.XXXXXX" 2>/dev/null) || lst=""
     if [ -n "$lst" ]; then
         list_archive "$part" >"$lst"
@@ -877,19 +952,13 @@ backup_mode() {
     fi
     if [ "$rc" -ne 0 ] || [ -z "$entries" ] || [ "$entries" -eq 0 ]; then
         log_error "archive failed integrity check (tar -tzf): $part"
-        rm -f "$part"
-        BACKUP_TMP=""
-        ensure_service_started
-        exit 1
+        fail_backup
     fi
 
     # Step 4: finalize under the real name (same-directory rename is atomic).
     mv -f "$part" "$file" || {
         log_error "cannot finalize archive: $file"
-        rm -f "$part"
-        BACKUP_TMP=""
-        ensure_service_started
-        exit 1
+        fail_backup
     }
     BACKUP_TMP=""
     write_checksum "$file"
@@ -909,6 +978,15 @@ backup_mode() {
     if [ "$MAX_PRE_RESTORE_SNAPSHOTS" -ge 1 ]; then
         cleanup_old_files "$BACKUP_DIR" "${BACKUP_PREFIX}_backup_before_restore_*.tar.gz" "$MAX_PRE_RESTORE_SNAPSHOTS" 1
     fi
+    # Clean artifacts left by a killed run (no EXIT trap) or an earlier
+    # staging configuration.
+    for f in "$BACKUP_DIR"/"${BACKUP_PREFIX}_backup_"*.tar.gz.part.*; do
+        [ -f "$f" ] || continue
+        rm -f "$f" 2>/dev/null && log_warn "removed stale partial archive: $f"
+    done
+    if [ "$STAGING_ENABLED" != 1 ] && [ -d "$BACKUP_DIR/.staging" ]; then
+        rm -rf "$BACKUP_DIR/.staging" 2>/dev/null
+    fi
 
     elapsed=$(( $(date +%s) - start_epoch ))
     log_info "backup completed successfully in ${elapsed}s: $file"
@@ -923,7 +1001,7 @@ backup_mode() {
 # otherwise the newest readable regular backup (before_restore snapshots and
 # unreadable archives are skipped).
 select_archive() {
-    local f newest="" cands=""
+    local f newest="" list_file
     if [ -n "$RESTORE_FILE" ]; then
         case "$RESTORE_FILE" in
             /*) ;;
@@ -934,12 +1012,14 @@ select_archive() {
         printf '%s\n' "$RESTORE_FILE"
         return 0
     fi
+    # Write the candidate list to a temp file and read it line by line (same
+    # pattern as verify_mode) so paths with spaces survive.
+    list_file=$(mktemp 2>/dev/null) || die "cannot create temp file for archive list"
     for f in "$BACKUP_DIR"/"${BACKUP_PREFIX}"_backup_*.tar.gz; do
         [ -f "$f" ] || continue
         case "$f" in *before_restore*) continue ;; esac
-        cands="$f
-$cands"
-    done
+        printf '%s\n' "$f"
+    done | sort -r >"$list_file"
     while IFS= read -r f; do
         [ -n "$f" ] || continue
         if is_archive_readable "$f"; then
@@ -947,9 +1027,8 @@ $cands"
             break
         fi
         log_warn "skipping unreadable archive: $f"
-    done <<EOF
-$cands
-EOF
+    done <"$list_file"
+    rm -f "$list_file" 2>/dev/null
     [ -n "$newest" ] || die "no readable backup archive found in $BACKUP_DIR (prefix: $BACKUP_PREFIX)"
     printf '%s\n' "$newest"
 }
@@ -966,16 +1045,19 @@ rollback_restore() {
             log_error "rollback failed; previous data left at: $2"
         fi
     fi
+    OLD_SIDE=""
     rm -f "$3" 2>/dev/null
     rm -rf "$4" 2>/dev/null
     exit 1
 }
 
 restore_mode() {
-    local ts archive answer option mode parent tmp entries_list nentries top old_side pre start_epoch elapsed
+    local ts archive answer option mode parent tmp entries_list nentries top old_side pre start_epoch elapsed leftover
     detect_sha_tool
     require_vars BACKUP_DIR SOURCE_DIR BACKUP_PREFIX
     check_prefix
+    is_uint "$MAX_BACKUPS" || die "MAX_BACKUPS must be a positive integer (got: $MAX_BACKUPS)"
+    [ "$MAX_BACKUPS" -ge 1 ] || die "MAX_BACKUPS must be >= 1"
     is_uint "$MAX_PRE_RESTORE_SNAPSHOTS" \
         || die "MAX_PRE_RESTORE_SNAPSHOTS must be a non-negative integer (got: $MAX_PRE_RESTORE_SNAPSHOTS)"
     [ -d "$BACKUP_DIR" ] || die "backup directory does not exist: $BACKUP_DIR"
@@ -986,19 +1068,26 @@ restore_mode() {
     fi
     ensure_dir "$LOG_DIR" "log directory"
 
-    ts=$(date +%Y%m%d_%H%M%S)
+    # Acquire lock before selecting the archive and prompting, so a concurrent
+    # backup cannot start (or delete the archive) mid-restore.
+    acquire_lock
+    start_epoch=$(date +%s)
+    ts=$(unique_timestamp)
     LOG_FILE="$LOG_DIR/${BACKUP_PREFIX}_restore_${ts}.log"
     log_info "restore mode started (timestamp: $ts)"
+
+    # An earlier interrupted restore may have left the original data in a
+    # *.pre_restore.* directory. Never overwrite it; require manual handling.
+    for leftover in "$SOURCE_DIR".pre_restore.*; do
+        [ -e "$leftover" ] || continue
+        die "found leftover from an interrupted restore: $leftover (move or remove it manually before restoring)"
+    done
 
     # Locate and integrity-check the archive BEFORE stopping anything or
     # touching data.
     archive=$(select_archive) || exit $?
     check_checksum "$archive" || die "checksum mismatch, refusing to restore: $archive"
     log_info "archive to restore: $archive"
-
-    # Acquire lock before prompts so a concurrent backup cannot start mid-restore.
-    acquire_lock
-    start_epoch=$(date +%s)
 
     printf 'Backup archive : %s\n' "$archive"
     printf 'Restore target : %s\n' "$SOURCE_DIR"
@@ -1067,7 +1156,7 @@ restore_mode() {
     mkdir -p "$parent" || die "cannot create parent directory: $parent"
     tmp=$(mktemp -d "$parent/.${BACKUP_PREFIX}_restore.XXXXXX" 2>/dev/null) || die "cannot create temp dir in $parent"
     RESTORE_TMP="$tmp"
-    if ! tar -zxf "$archive" -C "$tmp" 2>>"$LOG_FILE"; then
+    if ! tar -zxf "$archive" -C "$tmp" 2>>"$LOG_FILE" 9>&-; then
         log_error "extraction failed. See $LOG_FILE"
         exit 1
     fi
@@ -1082,9 +1171,12 @@ restore_mode() {
     old_side=""
     if [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
         old_side="${SOURCE_DIR}.pre_restore.$$"
-        rm -rf "$old_side" 2>/dev/null
+        # Register before mv so a signal arriving right after the rename is
+        # still handled by on_exit.
+        OLD_SIDE="$old_side"
         if ! mv "$SOURCE_DIR" "$old_side" 2>>"$LOG_FILE"; then
             log_error "failed to move existing data aside: $SOURCE_DIR. See $LOG_FILE"
+            OLD_SIDE=""
             exit 1
         fi
     fi
@@ -1127,6 +1219,7 @@ restore_mode() {
     if [ -n "$old_side" ] && [ -e "$old_side" ]; then
         rm -rf "$old_side" 2>/dev/null || log_warn "could not remove old data: $old_side"
     fi
+    OLD_SIDE=""
 
     # Step 5: start the service, then run the post-restore hooks.
     ensure_service_started
@@ -1135,6 +1228,7 @@ restore_mode() {
     if [ "$MAX_PRE_RESTORE_SNAPSHOTS" -ge 1 ]; then
         cleanup_old_files "$BACKUP_DIR" "${BACKUP_PREFIX}_backup_before_restore_*.tar.gz" "$MAX_PRE_RESTORE_SNAPSHOTS" 1
     fi
+    cleanup_old_files "$LOG_DIR" "${BACKUP_PREFIX}_restore_*.log" "$MAX_BACKUPS" 0
 
     elapsed=$(( $(date +%s) - start_epoch ))
     log_info "restore completed successfully in ${elapsed}s"

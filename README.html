@@ -743,7 +743,8 @@ BACKUP_DIR="/var/backups/myapp"</code></pre>
             <li>旧 <code>SOURCE_DIR</code> 重命名挪到一侧（<code>{SOURCE_DIR}.pre_restore.$$</code>）；</li>
             <li>新数据重命名就位（单顶层目录直接替换；多顶层条目全部移入 <code>SOURCE_DIR</code>）；</li>
             <li>全部成功后才删除临时目录与挪开的旧数据；</li>
-            <li>任一步失败：自动把旧数据挪回原位，报错退出（<code>trap</code> 负责启服与解锁）。</li>
+            <li>任一步失败：自动把旧数据挪回原位，报错退出（<code>trap</code> 负责启服与解锁）；</li>
+            <li>进程被 <code>kill -9</code> 等无法执行 <code>trap</code> 的情况：下次运行若发现 <code>{SOURCE_DIR}.pre_restore.*</code> 遗留目录，会拒绝继续并要求人工确认，绝不静默覆盖。</li>
           </ul></li>
         <li><strong>启服 → 恢复后置钩子 → 快照清理</strong>。</li>
       </ol>
@@ -768,8 +769,8 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
 
     <section id="errors">
       <h2><span class="num">08</span>异常与兜底</h2>
-      <p><code>trap ... EXIT</code> 捕获正常退出、报错退出与中断信号（<code>HUP</code> / <code>INT</code> / <code>TERM</code>，分别以 129 / 130 / 143 退出）。退出时先清理未完成的临时归档（<code>*.part.&lt;pid&gt;</code>）与解压临时目录，再尝试启服（若 <code>STOP_COMMAND</code> 曾实际执行），最后释放运行锁——任何退出路径都不会把服务留在停止状态、留下半成品归档或持有关锁。</p>
-      <p>所有由脚本执行的命令（停服 / 启服 / 钩子）都会关闭锁文件描述符，因此钩子或启动命令拉起的守护进程不会意外继承锁。</p>
+      <p><code>trap ... EXIT</code> 捕获正常退出、报错退出与中断信号（<code>HUP</code> / <code>INT</code> / <code>TERM</code>，分别以 129 / 130 / 143 退出）。退出时先清理未完成的临时归档（<code>*.part.&lt;pid&gt;</code>）、解压临时目录与 staging 副本，再尝试启服（若 <code>STOP_COMMAND</code> 曾实际执行），最后释放运行锁——任何退出路径都不会把服务留在停止状态、留下半成品归档或持有关锁。恢复中断导致旧数据被挪到 <code>*.pre_restore.*</code> 时，若目标目录已不存在会自动挪回，否则报错并保留现场。</p>
+      <p>所有由脚本执行的命令（停服 / 启服 / 钩子 / <code>tar</code> / <code>rsync</code>）都会关闭锁文件描述符，因此子进程或守护进程不会意外继承锁。</p>
       <p>分级失败策略（备份模式）：</p>
     <div class="table-wrap">
         <table>
@@ -806,10 +807,10 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
     <section id="cleanup">
       <h2><span class="num">09</span>滚动清理</h2>
       <ul>
-        <li><strong>匹配规则</strong>：备份包匹配 <code>{PREFIX}_backup_*.tar.gz</code>，日志匹配 <code>{PREFIX}_backup_*.log</code>，恢复前快照匹配 <code>{PREFIX}_backup_*.before_restore_*.tar.gz</code>，三类分别按各自上限保留。</li>
+        <li><strong>匹配规则</strong>：备份包匹配 <code>{PREFIX}_backup_*.tar.gz</code>，日志匹配 <code>{PREFIX}_backup_*.log</code>，恢复日志匹配 <code>{PREFIX}_restore_*.log</code>，恢复前快照匹配 <code>{PREFIX}_backup_before_restore_*.tar.gz</code>，各自按上限保留。</li>
         <li><strong>排序规则</strong>：按文件名字典序倒序排列（文件名含时间戳，字典序等同于时间序），不依赖文件 mtime。</li>
-        <li><strong>执行时机</strong>：仅备份（或恢复）成功后执行，避免失败时误删历史可用备份。</li>
-        <li><strong>不可读归档</strong>：无法通过 <code>tar -tzf</code> 的归档<strong>不计数、不自动删除</strong>，每次清理都会以 <code>[WARN]</code> 提示手工处理。这样半成品永远不会把有效备份挤出保留窗口。</li>
+        <li><strong>执行时机</strong>：备份与恢复成功后分别执行，避免失败时误删历史可用备份。同一秒内的多次运行会自动追加 <code>_2</code>、<code>_3</code> 后缀，不会互相覆盖。</li>
+        <li><strong>不可读归档</strong>：没有校验和 sidecar 且无法通过 <code>tar -tzf</code> 的归档<strong>不计数、不自动删除</strong>，每次清理都会以 <code>[WARN]</code> 提示手工处理；带 sidecar 的归档视为创建时已校验，清理时不再重复全量解压。这样半成品永远不会把有效备份挤出保留窗口，同时避免每次备份都解压全部历史归档。</li>
       </ul>
     </section>
 
@@ -820,7 +821,7 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
         <li><strong>恢复日志按次命名</strong>：<code>{PREFIX}_restore_{YYYYMMDD_HHMMSS}.log</code>，不再被下一次恢复清空，便于追溯恢复历史。</li>
         <li><strong>写入方式</strong>：每条日志先写入日志文件，再输出到终端：<code>INFO</code> 走 stdout，<code>WARN</code> / <code>ERROR</code> 走 stderr，便于 cron 分别收集。</li>
         <li><strong>内容</strong>：包含源目录、归档路径、归档条目数与大小、总耗时；<code>tar</code>、停服 / 启服命令和钩子的输出也会追加到日志。</li>
-        <li><strong>数量上限</strong>：备份日志与备份包各自按 <code>MAX_BACKUPS</code> 保留（默认 30 份），恢复前快照按 <code>MAX_PRE_RESTORE_SNAPSHOTS</code> 保留。</li>
+        <li><strong>数量上限</strong>：备份日志、备份包与恢复日志各自按 <code>MAX_BACKUPS</code> 保留（默认 30 份），恢复前快照按 <code>MAX_PRE_RESTORE_SNAPSHOTS</code> 保留。</li>
         <li><strong>没有按大小的上限</strong>：轮转只看份数，不看单个日志体积。如钩子输出量极大，需自行在钩子内控制输出。</li>
       </ul>
     </section>
@@ -887,7 +888,7 @@ make test    <span class="c"># 仅端到端测试（sh tests/run_tests.sh，无�
         </details>
         <details>
           <summary>cron 日志文件太多/太大</summary>
-          <div class="a">备份日志按 <code>MAX_BACKUPS</code>（默认 30 份）滚动删除，无需手动清理；如需保留更多天数，调大该值即可。没有按大小的轮转，钩子内请控制输出量。</div>
+          <div class="a">备份日志与恢复日志各自按 <code>MAX_BACKUPS</code>（默认 30 份）滚动删除，无需手动清理；如需保留更多天数，调大该值即可。没有按大小的轮转，钩子内请控制输出量。</div>
         </details>
         <details>
           <summary>钩子没有生效</summary>
@@ -903,7 +904,11 @@ make test    <span class="c"># 仅端到端测试（sh tests/run_tests.sh，无�
         </details>
         <details>
           <summary>日志中出现 &quot;skipping unreadable archive in retention&quot;</summary>
-          <div class="a">备份目录里有一份无法读取的归档（通常是磁盘写满或进程被 <code>kill -9</code> 后残留）。脚本不会把它当作有效备份，也不会自动删除；确认后手工删除即可。</div>
+          <div class="a">备份目录里有一份无法读取的归档（通常是磁盘写满或进程被 <code>kill -9</code> 后残留）。脚本不会把它当作有效备份，也不会自动删除；确认后手工删除即可。带 <code>.sha256</code> sidecar 的归档在清理时被视为创建时已校验，不再重复解压检查。</div>
+        </details>
+        <details>
+          <summary>报错 &quot;found leftover from an interrupted restore&quot;</summary>
+          <div class="a">上一次恢复被 <code>kill -9</code> 等强制中断，原数据留在 <code>{SOURCE_DIR}.pre_restore.*</code>。确认内容后手工挪回或清理，再重新恢复。</div>
         </details>
         <details>
           <summary>日志中出现 &quot;tar exited with code 1 and reported N non-trivial message(s)&quot;</summary>
