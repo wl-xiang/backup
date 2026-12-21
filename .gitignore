@@ -9,6 +9,7 @@ logs/
 
 # Agents
 .workbuddy/
+.trae-html-share-packages/
 
 # Python bytecode cache
 __pycache__/
