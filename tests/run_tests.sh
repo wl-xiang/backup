@@ -365,7 +365,8 @@ if command -v rsync >/dev/null 2>&1; then
     check "staging mode: order is pre-sync -> stop -> final sync -> start" "1" "$(printf '%s\n' "$out" | grep -A3 'pre-syncing' | grep -c 'final sync')"
     out=$(STAGING_ENABLED=1 BACKUP_DIR="$d/data/backups" ALLOW_BACKUP_INSIDE_SOURCE=1 run_case "$d"); rc=$?
     check "staging mode with nested BACKUP_DIR: backup succeeds" "0" "$rc"
-    check "staging mode with nested BACKUP_DIR: not copied into staging" "0" "$(find "$d/data/backups/.staging" -path '*backups/backups*' | wc -l | tr -d '[:space:]')"
+    check "staging mode with nested BACKUP_DIR: not copied into archive" "0" "$(tar -tzf "$d"/data/backups/app_backup_*.tar.gz | grep -c 'data/backups/')"
+    check "staging copy is removed after the run" "0" "$(ls -d "$d/data/backups/.staging" 2>/dev/null | wc -l | tr -d '[:space:]')"
 else
     ok "staging mode: rsync not installed, skipped"
 fi
@@ -401,6 +402,61 @@ check "start failure warning present" "1" "$(printf '%s\n' "$out" | grep -c 'sta
 out=$(SOURCE_DIR="$d/data" run_case "$d" -q); rc=$?
 check "--quiet prints no INFO lines" "0" "$(printf '%s\n' "$out" | grep -c '\[INFO\]')"
 check "--quiet still succeeds" "0" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(run_case "$d"); rc1=$?
+out2=$(run_case "$d"); rc2=$?
+check "two backups in the same second both succeed" "0 0" "$rc1 $rc2"
+check "two backups in the same second keep two distinct archives" "2" "$(count_files "$d"/backups/app_backup_*.tar.gz)"
+check "two backups in the same second keep two distinct logs" "2" "$(count_files "$d"/logs/app_backup_*.log)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+: >"$d/logs/app_restore_20200101_000001.log"
+: >"$d/logs/app_restore_20200101_000002.log"
+: >"$d/logs/app_restore_20200101_000003.log"
+out=$(MAX_BACKUPS=2 run_case "$d" --restore-latest --target-dir "$d/outr" --yes); rc=$?
+check "restore log retention run succeeds" "0" "$rc"
+check "restore logs are rolled up to MAX_BACKUPS" "2" "$(count_files "$d"/logs/app_restore_*.log)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+mkdir -p "$d/data.pre_restore.99999"
+out=$(run_case "$d" --restore-latest --target-dir "$d/data" --yes); rc=$?
+check "leftover pre_restore directory blocks the restore" "1" "$rc"
+check "leftover refusal names the directory" "1" "$(printf '%s\n' "$out" | grep -c 'leftover from an interrupted restore')"
+check "leftover directory is not deleted" "1" "$(ls -d "$d/data.pre_restore.99999" 2>/dev/null | wc -l | tr -d '[:space:]')"
+check "original data untouched" "v1" "$(cat "$d/data/a.txt" 2>/dev/null)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+: >"$d/backups/app_backup_20990101_000000.tar.gz.part.99999"
+out=$(run_case "$d"); rc=$?
+check "backup succeeds with a stale .part file present" "0" "$rc"
+check "stale .part file removed by retention" "0" "$(count_files "$d"/backups/*.part.*)"
+check "stale .part removal reported" "1" "$(printf '%s\n' "$out" | grep -c 'removed stale partial archive')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+real_mv=$(command -v mv)
+mkdir -p "$d/fakebin"
+cat >"$d/fakebin/mv" <<EOF
+#!/bin/sh
+case "\$2" in
+    *.pre_restore.*) "$real_mv" "\$@"; kill -TERM "\$PPID"; exit 0 ;;
+esac
+exec "$real_mv" "\$@"
+EOF
+chmod +x "$d/fakebin/mv"
+PATH="$d/fakebin:$PATH" STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/data" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" \
+    "$d/backup.sh" --restore-latest --target-dir "$d/data" --yes >/dev/null 2>&1
+check "interrupted restore moves the previous data back" "v1" "$(cat "$d/data/a.txt" 2>/dev/null)"
+check "interrupted restore leaves no pre_restore directory" "0" "$(count_files "$d"/data.pre_restore.*)"
+rm -rf "$d/fakebin"
 
 # ----------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

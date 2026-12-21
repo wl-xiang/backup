@@ -189,7 +189,8 @@ Linux 服务器通用备份与恢复脚本。可在 `sh`（dash / BusyBox ash）
    - 旧 `SOURCE_DIR` 重命名挪到一侧（`{SOURCE_DIR}.pre_restore.$$`）；
    - 新数据重命名就位（单顶层目录直接替换；多顶层条目全部移入 `SOURCE_DIR`）；
    - 全部成功后才删除临时目录与挪开的旧数据；
-   - 任一步失败：自动把旧数据挪回原位，报错退出（`trap` 负责启服与解锁）。
+   - 任一步失败：自动把旧数据挪回原位，报错退出（`trap` 负责启服与解锁）；
+   - 进程被 `kill -9` 等无法执行 `trap` 的情况：下次运行若发现 `{SOURCE_DIR}.pre_restore.*` 遗留目录，会拒绝继续并要求人工确认，绝不静默覆盖。
 8. **启服 → 恢复后置钩子 → 快照清理**。
 
 恢复默认读取配置中的 `SOURCE_DIR` 和 `BACKUP_DIR`。如需恢复到其他位置或指定归档：
@@ -217,9 +218,9 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
 
 ## 异常与兜底
 
-`trap ... EXIT` 捕获正常退出、报错退出与中断信号（`HUP` / `INT` / `TERM`，分别以 129 / 130 / 143 退出）。退出时先清理未完成的临时归档（`*.part.<pid>`）与解压临时目录，再尝试启服（若 `STOP_COMMAND` 曾实际执行），最后释放运行锁——任何退出路径都不会把服务留在停止状态、留下半成品归档或持有关锁。
+`trap ... EXIT` 捕获正常退出、报错退出与中断信号（`HUP` / `INT` / `TERM`，分别以 129 / 130 / 143 退出）。退出时先清理未完成的临时归档（`*.part.<pid>`）、解压临时目录与 staging 副本，再尝试启服（若 `STOP_COMMAND` 曾实际执行），最后释放运行锁——任何退出路径都不会把服务留在停止状态、留下半成品归档或持有关锁。恢复中断导致旧数据被挪到 `*.pre_restore.*` 时，若目标目录已不存在会自动挪回，否则报错并保留现场。
 
-所有由脚本执行的命令（停服 / 启服 / 钩子）都会关闭锁文件描述符，因此钩子或启动命令拉起的守护进程不会意外继承锁。
+所有由脚本执行的命令（停服 / 启服 / 钩子 / `tar` / `rsync`）都会关闭锁文件描述符，因此子进程或守护进程不会意外继承锁。
 
 分级失败策略（备份模式）：
 
@@ -248,10 +249,10 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
 
 ## 滚动清理
 
-- **匹配规则**：备份包匹配 `{PREFIX}_backup_*.tar.gz`，日志匹配 `{PREFIX}_backup_*.log`，恢复前快照匹配 `{PREFIX}_backup_*.before_restore_*.tar.gz`，三类分别按各自上限保留。
+- **匹配规则**：备份包匹配 `{PREFIX}_backup_*.tar.gz`，日志匹配 `{PREFIX}_backup_*.log`，恢复日志匹配 `{PREFIX}_restore_*.log`，恢复前快照匹配 `{PREFIX}_backup_before_restore_*.tar.gz`，各自按上限保留。
 - **排序规则**：按文件名字典序倒序排列（文件名含时间戳，字典序等同于时间序），不依赖文件 mtime。
-- **执行时机**：仅备份（或恢复）成功后执行，避免失败时误删历史可用备份。
-- **不可读归档**：无法通过 `tar -tzf` 的归档**不计数、不自动删除**，每次清理都会以 `[WARN]` 提示手工处理。这样半成品永远不会把有效备份挤出保留窗口。
+- **执行时机**：备份与恢复成功后分别执行，避免失败时误删历史可用备份。同一秒内的多次运行会自动追加 `_2`、`_3` 后缀，不会互相覆盖。
+- **不可读归档**：没有校验和 sidecar 且无法通过 `tar -tzf` 的归档**不计数、不自动删除**，每次清理都会以 `[WARN]` 提示手工处理；带 sidecar 的归档视为创建时已校验，清理时不再重复全量解压。这样半成品永远不会把有效备份挤出保留窗口，同时避免每次备份都解压全部历史归档。
 
 ## 日志
 
@@ -259,7 +260,7 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
 - **恢复日志按次命名**：`{PREFIX}_restore_{YYYYMMDD_HHMMSS}.log`，不再被下一次恢复清空，便于追溯恢复历史。
 - **写入方式**：每条日志先写入日志文件，再输出到终端：`INFO` 走 stdout，`WARN` / `ERROR` 走 stderr，便于 cron 分别收集。
 - **内容**：包含源目录、归档路径、归档条目数与大小、总耗时；`tar`、停服 / 启服命令和钩子的输出也会追加到日志。
-- **数量上限**：备份日志与备份包各自按 `MAX_BACKUPS` 保留（默认 30 份），恢复前快照按 `MAX_PRE_RESTORE_SNAPSHOTS` 保留。
+- **数量上限**：备份日志、备份包与恢复日志各自按 `MAX_BACKUPS` 保留（默认 30 份），恢复前快照按 `MAX_PRE_RESTORE_SNAPSHOTS` 保留。
 - **没有按大小的上限**：轮转只看份数，不看单个日志体积。如钩子输出量极大，需自行在钩子内控制输出。
 
 ## 使用示例
@@ -334,11 +335,12 @@ make test    # 仅端到端测试（sh tests/run_tests.sh，无需安装任何�
 - **报错 "failed to load .env"**：`.env` 中有语法错误或某个命令返回非 0。`.env` 是被 shell 直接执行的，请检查其中的引号、`$(...)` 和命令。
 - **报错 "inside SOURCE_DIR and would be archived on every run"**：`BACKUP_DIR` 或 `LOG_DIR` 位于 `SOURCE_DIR` 内，每份归档都会包含之前所有归档。把目录移出去，或设置 `ALLOW_BACKUP_INSIDE_SOURCE=1` 让脚本自动排除它们。
 - **报错 "refusing to restore into top-level directory"**：恢复目标规范化后是一级目录（如 `/opt`）。检查 `SOURCE_DIR` 是否漏写了子目录；确需恢复到一级目录时设置 `ALLOW_TOP_LEVEL_RESTORE=1`。
-- **cron 日志文件太多/太大**：备份日志按 `MAX_BACKUPS`（默认 30 份）滚动删除，无需手动清理；如需保留更多天数，调大该值即可。没有按大小的轮转，钩子内请控制输出量。
+- **cron 日志文件太多/太大**：备份日志与恢复日志各自按 `MAX_BACKUPS`（默认 30 份）滚动删除，无需手动清理；如需保留更多天数，调大该值即可。没有按大小的轮转，钩子内请控制输出量。
 - **钩子没有生效**：确认变量名拼写（`PRE_BACKUP_COMMAND` / `POST_BACKUP_COMMAND` / `PRE_RESTORE_COMMAND` / `POST_RESTORE_COMMAND`，编号扩展为 `..._1` 到 `..._10`），并且使用对应模式的钩子（备份钩子不会在恢复模式执行，反之亦然）。
 - **钩子中途一条失败，后面的还执行吗**：执行。失败仅记录 `[WARN]`，链中后续命令与主流程都继续；空项同样只跳过自身。
 - **钩子失败导致备份失败了吗**：没有。钩子失败仅记录 `[WARN]` 并继续；只有停服 / 打包 / 校验失败才会中止备份。
-- **日志中出现 "skipping unreadable archive in retention"**：备份目录里有一份无法读取的归档（通常是磁盘写满或进程被 `kill -9` 后残留）。脚本不会把它当作有效备份，也不会自动删除；确认后手工删除即可。
+- **日志中出现 "skipping unreadable archive in retention"**：备份目录里有一份无法读取的归档（通常是磁盘写满或进程被 `kill -9` 后残留）。脚本不会把它当作有效备份，也不会自动删除；确认后手工删除即可。带 `.sha256` sidecar 的归档在清理时被视为创建时已校验，不再重复解压检查。
+- **报错 "found leftover from an interrupted restore"**：上一次恢复被 `kill -9` 等强制中断，原数据留在 `{SOURCE_DIR}.pre_restore.*`。确认内容后手工挪回或清理，再重新恢复。
 - **日志中出现 "tar exited with code 1 and reported N non-trivial message(s)"**：归档可读，但 `tar` 报告了权限不足之类的消息，部分文件可能没有进入归档。查看当次日志确认；若需要严格保证完整，设置 `STRICT_TAR=1`。
 - **报错 "source directory does not exist"**：`SOURCE_DIR` 路径不存在或不是目录（相对路径以脚本目录为基准，`..` 会被折叠）。
 - **报错 "MAX_BACKUPS must be a positive integer"**：`MAX_BACKUPS` 必须为 ≥ 1 的整数。
