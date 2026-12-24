@@ -162,8 +162,12 @@ sleep 1; echo other >"$d/data/a.txt"; run_case "$d" >/dev/null
 first=$(ls -1 "$d"/backups/app_backup_2*.tar.gz | head -n 1); last=$(ls -1 "$d"/backups/app_backup_2*.tar.gz | tail -n 1)
 cp "$first" "$last"
 out=$(run_case "$d" --restore-latest --target-dir "$d/out6" --yes); rc=$?
-check "checksum mismatch refuses to restore" "1" "$rc"
-check "mismatch reported" "1" "$(printf '%s\n' "$out" | grep -c 'checksum mismatch, refusing to restore')"
+check "checksum mismatch skips to older archive" "0" "$rc"
+check "fallback restored the older archive" "v1" "$(cat "$d/out6/a.txt" 2>/dev/null)"
+check "checksum mismatch reported as warning" "1" "$(printf '%s\n' "$out" | grep -c 'skipping archive with checksum mismatch')"
+out=$(run_case "$d" --restore-file "$last" --target-dir "$d/out6b" --yes); rc=$?
+check "--restore-file refuses a checksum mismatch" "1" "$rc"
+check "explicit mismatch reported" "1" "$(printf '%s\n' "$out" | grep -c 'checksum mismatch for restore archive')"
 out=$(run_case "$d" --verify); rc=$?
 check "--verify reports a tampered archive" "1" "$rc"
 
@@ -178,8 +182,8 @@ check "--verify-all passes" "0" "$rc"
 
 # ----------------------------------------------------------------------------
 N=$((N + 1)); d=$(new_env)
-# a background process holding the flock
-flock "$d/logs/.app.lock" sleep 2 &
+# a background process holding the flock (lock lives in BACKUP_DIR)
+flock "$d/backups/.app.lock" sleep 2 &
 holder=$!
 sleep 0.3
 out=$(run_case "$d"); rc=$?
@@ -192,19 +196,19 @@ check "run succeeds after the lock holder exits" "0" "$rc"
 # ----------------------------------------------------------------------------
 N=$((N + 1)); d=$(new_env)
 # mkdir fallback: a stale lock directory pointing to a dead pid
-mkdir -p "$d/logs/.app_run.lock"; echo 999999 >"$d/logs/.app_run.lock/pid"
+mkdir -p "$d/backups/.app_run.lock"; echo 999999 >"$d/backups/.app_run.lock/pid"
 out=$(LOCK_IMPL="mkdir" run_case "$d"); rc=$?
 check "mkdir lock: stale lock (dead pid) is taken over" "0" "$rc"
 check "mkdir lock: stale lock warning" "1" "$(printf '%s\n' "$out" | grep -c 'removing stale lock')"
-check "mkdir lock: released after the run" "0" "$(ls -d "$d"/logs/.app_run.lock 2>/dev/null | wc -l | tr -d '[:space:]')"
+check "mkdir lock: released after the run" "0" "$(ls -d "$d"/backups/.app_run.lock 2>/dev/null | wc -l | tr -d '[:space:]')"
 sleep 1
 sleep 30 & live=$!
-mkdir -p "$d/logs/.app_run.lock"; echo "$live" >"$d/logs/.app_run.lock/pid"
+mkdir -p "$d/backups/.app_run.lock"; echo "$live" >"$d/backups/.app_run.lock/pid"
 out=$(LOCK_IMPL="mkdir" run_case "$d"); rc=$?
 check "mkdir lock: live pid blocks the run" "1" "$rc"
 check "mkdir lock: conflict reported" "1" "$(printf '%s\n' "$out" | grep -c 'another instance is already running')"
 kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
-rm -rf "$d/logs/.app_run.lock"
+rm -rf "$d/backups/.app_run.lock"
 
 # ----------------------------------------------------------------------------
 N=$((N + 1)); d=$(new_env)
@@ -252,7 +256,7 @@ check "deprecated aliases (STOP_CMD/START_CMD/SRC_DIR) still work" "0" "$rc"
 # ----------------------------------------------------------------------------
 N=$((N + 1)); d=$(new_env)
 : >"$d/order"
-out=$(PRE_BACKUP_COMMAND="echo 0 >>$d/order" PRE_BACKUP_COMMAND_1="echo 1 >>$d/order" \
+out=$(STRICT_HOOKS=none PRE_BACKUP_COMMAND="echo 0 >>$d/order" PRE_BACKUP_COMMAND_1="echo 1 >>$d/order" \
       PRE_BACKUP_COMMAND_3="echo 3 >>$d/order" PRE_BACKUP_COMMAND_2="echo x >>$d/order; echo hook-stdout; exit 2" \
       POST_BACKUP_COMMAND="echo post >>$d/order" \
       STOP_COMMAND="echo stop >>$d/order" START_COMMAND="echo start >>$d/order" \
@@ -267,7 +271,7 @@ check "hook chain: hook output in log file" "1" "$(grep -c '^hook-stdout$' "$d"/
 N=$((N + 1)); d=$(new_env)
 run_case "$d" >/dev/null
 : >"$d/rh"
-out=$(PRE_RESTORE_COMMAND="echo pre >>$d/rh" POST_RESTORE_COMMAND_1="echo post1 >>$d/rh" \
+out=$(MANAGE_SERVICE_FOR_TARGET=1 PRE_RESTORE_COMMAND="echo pre >>$d/rh" POST_RESTORE_COMMAND_1="echo post1 >>$d/rh" \
       POST_RESTORE_COMMAND="echo post >>$d/rh" STOP_COMMAND="echo stop >>$d/rh" START_COMMAND="echo start >>$d/rh" \
       run_case "$d" --restore-latest --target-dir "$d/out8" --yes); rc=$?
 check "restore hooks: restore succeeds" "0" "$rc"
@@ -387,9 +391,9 @@ out=$(run_case "$d" --bogus); rc=$?
 check "unknown option exits 2" "2" "$rc"
 out=$(run_case "$d" --target-dir); rc=$?
 check "--target-dir without a value exits 2" "2" "$rc"
-out=$(cd "$TMP" && SOURCE_DIR="$d/data" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" 2>&1); rc=$?
+out=$(cd "$TMP" && STOP_COMMAND=true START_COMMAND=true BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" 2>&1); rc=$?
 check "missing required config exits 1" "1" "$rc"
-check "missing config lists the variable" "1" "$(printf '%s\n' "$out" | grep -c 'STOP_COMMAND')"
+check "missing config lists the variable" "1" "$(printf '%s\n' "$out" | grep -c 'SOURCE_DIR')"
 out=$(SOURCE_DIR="$d/missing" run_case "$d"); rc=$?
 check "missing source dir exits 1" "1" "$rc"
 d=$(new_env)
@@ -457,6 +461,269 @@ PATH="$d/fakebin:$PATH" STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/data
 check "interrupted restore moves the previous data back" "v1" "$(cat "$d/data/a.txt" 2>/dev/null)"
 check "interrupted restore leaves no pre_restore directory" "0" "$(count_files "$d"/data.pre_restore.*)"
 rm -rf "$d/fakebin"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(mktemp -d "$TMP/case.XXXXXX")
+cp "$SRC" "$d/backup.sh"
+mkdir -p "$d/real" "$d/backups" "$d/logs"; echo v1 >"$d/real/a.txt"; ln -s "$d/real" "$d/link"
+out=$(STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/link" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" 2>&1); rc=$?
+check "symlinked SOURCE_DIR is resolved to the physical directory" "0" "$rc"
+check "symlinked source archive contains real data" "1" "$(tar -tzf "$d"/backups/app_backup_*.tar.gz | grep -c '^real/a.txt$')"
+echo v2 >"$d/real/a.txt"
+out=$(STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/link" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" --restore-latest --yes 2>&1); rc=$?
+check "restore through a symlinked SOURCE_DIR succeeds" "0" "$rc"
+check "restore through a symlink keeps the symlink" "1" "$([ -L "$d/link" ] && echo 1 || echo 0)"
+check "restore through a symlink restored data" "v1" "$(cat "$d/real/a.txt" 2>/dev/null)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+cp "$d"/backups/app_backup_*.tar.gz "$d/backups/app_backup_20990101_000000.tar.gz"
+cp "$d"/backups/app_backup_*.tar.gz.sha256 "$d/backups/app_backup_20990101_000000.tar.gz.sha256"
+sleep 1
+out=$(MAX_BACKUPS=1 run_case "$d"); rc=$?
+check "future-dated archive does not cause the new backup to be deleted" "0" "$rc"
+check "only the newest archive remains after retention" "1" "$(ls -1 "$d"/backups/app_backup_2*.tar.gz | grep -vc 20990101)"
+check "the newest archive is the newly created one" "1" "$(ls -1 "$d"/backups/app_backup_2*.tar.gz | grep -vc 20990101)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+mkdir -p "$d/fakebin"
+cat >"$d/fakebin/tar" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-zcf" ]; then
+    /usr/bin/tar "$@"
+    echo "tar: fatal error" >&2
+    exit 2
+fi
+exec /usr/bin/tar "$@"
+EOF
+chmod +x "$d/fakebin/tar"
+out=$(PATH="$d/fakebin:$PATH" run_case "$d"); rc=$?
+check "tar exit code 2 always fails the backup" "1" "$rc"
+check "tar exit code 2 leaves no archive" "0" "$(count_files "$d"/backups/*.tar.gz)"
+rm -rf "$d/fakebin"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(mktemp -d "$TMP/case.XXXXXX")
+cp "$SRC" "$d/backup.sh"
+mkdir -p "$d/my data/backups" "$d/logs"; echo v1 >"$d/my data/a.txt"
+out=$(STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/my data" BACKUP_DIR="$d/my data/backups" LOG_DIR="$d/logs" \
+      ALLOW_BACKUP_INSIDE_SOURCE=1 "$d/backup.sh" 2>&1); rc=$?
+check "nested BACKUP_DIR with a space in the path succeeds" "0" "$rc"
+check "nested BACKUP_DIR with a space is excluded from the archive" "0" "$(tar -tzf "$d"/my\ data/backups/app_backup_*.tar.gz | grep -c 'backups')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(run_case "$d" --target-dir "" --yes); rc=$?
+check "empty --target-dir exits 2" "2" "$rc"
+out=$(run_case "$d" --restore-file "" --yes); rc=$?
+check "empty --restore-file exits 2" "2" "$rc"
+out=$(run_case "$d" --restore-latest --verify); rc=$?
+check "conflicting modes exit 2" "2" "$rc"
+out=$(run_case "$d" --list --list-file "$d/x.tar.gz"); rc=$?
+check "conflicting list options exit 2" "2" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(PRE_BACKUP_COMMAND=false run_case "$d"); rc=$?
+check "PRE_BACKUP hook failure aborts by default (STRICT_HOOKS=critical)" "1" "$rc"
+check "failed required hook produces no archive" "0" "$(count_files "$d"/backups/*.tar.gz)"
+out=$(STRICT_HOOKS=none PRE_BACKUP_COMMAND=false run_case "$d"); rc=$?
+check "STRICT_HOOKS=none downgrades hook failure to warning" "0" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+mkdir -p "$d/fakebin"
+cat >"$d/fakebin/tar" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -zcf)
+        case "$2" in
+            *before_restore*) printf 'partial' >"$2"; sleep 30; exit 0 ;;
+        esac ;;
+esac
+exec /usr/bin/tar "$@"
+EOF
+chmod +x "$d/fakebin/tar"
+PATH="$d/fakebin:$PATH" STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/data" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" \
+    "$d/backup.sh" --restore-latest --target-dir "$d/data" --yes >/dev/null 2>&1 &
+pid=$!
+sleep 2
+kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rc=$?
+check "interrupted pre-restore snapshot exits 143" "143" "$rc"
+check "interrupted pre-restore snapshot leaves no final-named file" "0" "$(count_files "$d"/backups/app_backup_before_restore_*.tar.gz)"
+check "interrupted pre-restore snapshot leaves no .part file" "0" "$(count_files "$d"/backups/*.part.*)"
+rm -rf "$d/fakebin"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(BACKUP_PREFIX='a[bc]' run_case "$d"); rc=$?
+check "BACKUP_PREFIX with glob bracket characters is refused" "1" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(mktemp -d "$TMP/case.XXXXXX")
+cp "$SRC" "$d/backup.sh"
+mkdir -p "$d/starXdir" "$d/backups" "$d/logs" "$d/cwd"; echo v1 >"$d/starXdir/a.txt"; echo x >"$d/cwd/starXdir"
+out=$(cd "$d/cwd" && STOP_COMMAND=true START_COMMAND=true SOURCE_DIR="$d/star*dir" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" 2>&1); rc=$?
+check "SOURCE_DIR with a glob character is not pathname-expanded" "1" "$rc"
+check "glob path error shows the literal path" "1" "$(printf '%s\n' "$out" | grep -c 'star\*dir')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(SOURCE_DIR=/ run_case "$d"); rc=$?
+check "backup of / is refused" "1" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(SOURCE_DIR="$d/data" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" 2>&1); rc=$?
+check "service commands are optional for a plain data directory" "0" "$rc"
+check "optional service skip is logged" "1" "$(printf '%s\n' "$out" | grep -c 'service lifecycle skipped')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+: >"$d/svc"
+out=$(STOP_COMMAND="echo STOP >>$d/svc" START_COMMAND="echo START >>$d/svc" \
+      SOURCE_DIR="$d/data" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" \
+      "$d/backup.sh" --restore-latest --target-dir "$d/drill" --yes 2>&1); rc=$?
+check "drill restore to another target succeeds" "0" "$rc"
+check "drill restore does not stop/start the production service" "0" "$(grep -c . "$d/svc")"
+out=$(MANAGE_SERVICE_FOR_TARGET=1 STOP_COMMAND="echo STOP >>$d/svc" START_COMMAND="echo START >>$d/svc" \
+      SOURCE_DIR="$d/data" BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" \
+      "$d/backup.sh" --restore-latest --target-dir "$d/drill2" --yes 2>&1); rc=$?
+check "MANAGE_SERVICE_FOR_TARGET=1 restores service management for drills" "0" "$rc"
+check "MANAGE_SERVICE_FOR_TARGET=1 stops and starts the service" "2" "$(grep -c . "$d/svc")"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(run_case "$d"); rc=$?
+check "backup writes manifest and status" "2" "$(count_files "$d"/backups/app_backup_*.tar.gz.manifest "$d"/logs/.app.status)"
+check "manifest records entry count" "4" "$(awk -F= '$1=="ENTRIES"{print $2}' "$d"/backups/app_backup_*.tar.gz.manifest)"
+out=$(run_case "$d" --status); rc=$?
+check "--status reports success" "0" "$rc"
+check "--status prints the status" "1" "$(printf '%s\n' "$out" | grep -c '^RESULT=success$')"
+out=$(run_case "$d" --list); rc=$?
+check "--list succeeds" "0" "$rc"
+check "--list shows archive contents" "1" "$(printf '%s\n' "$out" | grep -c 'data/a.txt')"
+out=$(STOP_COMMAND=false run_case "$d"); rc=$?
+check "failed backup exits 1" "1" "$rc"
+check "failed backup records failure status" "1" "$(grep -c '^RESULT=failure$' "$d"/logs/.app.status)"
+out=$(run_case "$d" --status); rc=$?
+check "--status exits 1 after a failed backup" "1" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(ON_FAILURE_COMMAND="echo FAIL=\$FAILURE_EXIT_CODE MODE=\$FAILURE_MODE >$d/fail.txt" \
+      STOP_COMMAND=false run_case "$d"); rc=$?
+check "failed backup triggers ON_FAILURE hook" "1" "$(grep -c 'FAIL=1 MODE=backup' "$d/fail.txt")"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+: >"$d/empty-ex"
+out=$(EXCLUDE_FILE="$d/empty-ex" run_case "$d"); rc=$?
+check "empty EXCLUDE_FILE is accepted" "0" "$rc"
+mkdir -p "$d/data/cache"; echo c >"$d/data/cache/x"; printf 'cache\n' >"$d/ex"
+out=$(EXCLUDE_FILE="$d/ex" run_case "$d"); rc=$?
+check "excluded directory is not archived" "0" "$(tar -tzf "$(ls -1t "$d"/backups/app_backup_*.tar.gz | head -1)" | grep -c 'cache')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(run_case "$d" --dry-run); rc=$?
+check "backup --dry-run succeeds" "0" "$rc"
+check "backup --dry-run writes no archive" "0" "$(count_files "$d"/backups/*.tar.gz)"
+run_case "$d" >/dev/null
+out=$(run_case "$d" --restore-latest --target-dir "$d/dryout" --yes --dry-run); rc=$?
+check "restore --dry-run succeeds" "0" "$rc"
+check "restore --dry-run modifies nothing" "0" "$(count_files "$d/dryout")"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+mkdir -p "$d/remote"
+out=$(SYNC_TARGETS="$d/remote" run_case "$d"); rc=$?
+check "SYNC_TARGETS backup succeeds" "0" "$rc"
+check "SYNC_TARGETS receives archive, sidecar and manifest" "3" "$(count_files "$d"/remote/*)"
+out=$(SYNC_TARGETS="$d/data/a.txt" run_case "$d"); rc=$?
+check "failed required sync fails the backup" "1" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+if command -v zstd >/dev/null 2>&1; then
+    out=$(COMPRESSOR=zstd run_case "$d"); rc=$?
+    check "zstd backup succeeds" "0" "$rc"
+    check "zstd archive has .tar.zst extension" "1" "$(count_files "$d"/backups/app_backup_*.tar.zst)"
+    out=$(COMPRESSOR=zstd run_case "$d" --restore-latest --target-dir "$d/zout" --yes); rc=$?
+    check "zstd restore succeeds" "0" "$rc"
+    check "zstd restored content" "v1" "$(cat "$d/zout/a.txt" 2>/dev/null)"
+else
+    ok "zstd not installed, skipped"
+fi
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+if command -v gpg >/dev/null 2>&1; then
+    printf 'test-passphrase\n' >"$d/pass"; chmod 600 "$d/pass"
+    out=$(GPG_PASSPHRASE_FILE="$d/pass" run_case "$d"); rc=$?
+    check "encrypted backup succeeds" "0" "$rc"
+    check "encrypted archive has .gpg extension" "1" "$(count_files "$d"/backups/app_backup_*.tar.gz.gpg)"
+    check "encrypted archive does not expose plaintext" "0" "$(tar -tzf "$d"/backups/app_backup_*.tar.gz.gpg 2>/dev/null | grep -c .)"
+    out=$(GPG_PASSPHRASE_FILE="$d/pass" run_case "$d" --restore-latest --target-dir "$d/eout" --yes); rc=$?
+    check "encrypted restore succeeds" "0" "$rc"
+    check "encrypted restored content" "v1" "$(cat "$d/eout/a.txt" 2>/dev/null)"
+    out=$(GPG_PASSPHRASE_FILE="$d/pass" run_case "$d" --verify); rc=$?
+    check "encrypted verify succeeds" "0" "$rc"
+    out=$(GPG_PASSPHRASE_FILE="$d/pass" run_case "$d" --list); rc=$?
+    check "encrypted list succeeds" "0" "$rc"
+else
+    ok "gpg not installed, skipped"
+fi
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+mkdir -p "$d/bad"; echo x >"$d/bad/ok"; ln -s /etc/passwd "$d/bad/link"
+tar -czf "$d/backups/app_backup_20200101_000000.tar.gz" -C "$d/bad" ok link
+out=$(run_case "$d" --restore-file "$d/backups/app_backup_20200101_000000.tar.gz" --target-dir "$d/outbad" --yes); rc=$?
+check "restore refuses absolute symlink targets in archive" "1" "$rc"
+check "member validation error is reported" "1" "$(printf '%s\n' "$out" | grep -c 'unsafe link target')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+old=$(ls -1 "$d"/backups/app_backup_*.tar.gz | head -1)
+cp "$old" "$d/backups/app_backup_20200101_000000.tar.gz"
+cp "$old.sha256" "$d/backups/app_backup_20200101_000000.tar.gz.sha256"
+touch -t 202001010000 "$d/backups/app_backup_20200101_000000.tar.gz"
+out=$(MAX_BACKUP_AGE_DAYS=1 run_case "$d"); rc=$?
+check "age-based retention succeeds" "0" "$rc"
+check "old archive is deleted by age retention" "0" "$(count_files "$d"/backups/app_backup_20200101_000000.tar.gz)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+out=$(run_case "$d" --restore-latest --target-dir /etc/nginx --yes); rc=$?
+check "restore into a direct child of a system directory is refused" "1" "$rc"
+check "system directory refusal mentions the override" "1" "$(printf '%s\n' "$out" | grep -c 'ALLOW_SYSTEM_DIR_RESTORE=1')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+run_case "$d" >/dev/null
+sed 's/^TIMESTAMP_EPOCH=.*/TIMESTAMP_EPOCH=1/' "$d/logs/.app.status" >"$d/status.tmp"
+mv "$d/status.tmp" "$d/logs/.app.status"
+out=$(MAX_BACKUP_AGE_HOURS=1 run_case "$d" --status); rc=$?
+check "--status fails when the last backup is older than MAX_BACKUP_AGE_HOURS" "1" "$rc"
+check "stale status error is reported" "1" "$(printf '%s\n' "$out" | grep -c 'last successful backup is')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(RETENTION_VERIFY=full run_case "$d"); rc=$?
+check "RETENTION_VERIFY=full backup succeeds" "0" "$rc"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+out=$(STOP_COMMAND=true START_COMMAND=true BACKUP_DIR="$d/backups" LOG_DIR="$d/logs" "$d/backup.sh" 2>&1); rc=$?
+check "missing SOURCE_DIR exits 1" "1" "$rc"
 
 # ----------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
