@@ -572,6 +572,104 @@ check "glob path error shows the literal path" "1" "$(printf '%s\n' "$out" | gre
 
 # ----------------------------------------------------------------------------
 N=$((N + 1)); d=$(new_env)
+echo payload >"$d/data/single.csv"
+echo keep >"$d/data/other.txt"
+out=$(SOURCE_DIR="$d/data/single.csv" run_case "$d"); rc=$?
+check "single-file backup exits 0" "0" "$rc"
+check "single-file archive contains only the file" "single.csv" "$(tar -tzf "$d"/backups/app_backup_*.tar.gz)"
+check "single-file manifest records source kind" "file" "$(awk -F= '$1=="SOURCE_KIND"{print $2}' "$d"/backups/app_backup_*.tar.gz.manifest)"
+echo changed >"$d/data/single.csv"
+out=$(SOURCE_DIR="$d/data/single.csv" run_case "$d" --restore-latest --yes); rc=$?
+check "single-file in-place restore exits 0" "0" "$rc"
+check "single-file in-place restore content" "payload" "$(cat "$d/data/single.csv")"
+check "single-file restore leaves sibling untouched" "keep" "$(cat "$d/data/other.txt")"
+check "single-file partial snapshot created" "1" "$(count_files "$d"/backups/app_backup_before_restore_*.tar.gz)"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+mkdir -p "$d/data/app_dir.csv"
+echo one >"$d/data/app_1.csv"
+echo two >"$d/data/app_2.csv"
+echo three >"$d/data/app_3 x.csv"
+echo other >"$d/data/other.txt"
+out=$(SOURCE_DIR="$d/data/app_*.csv" run_case "$d"); rc=$?
+check "glob backup exits 0" "0" "$rc"
+check "glob archive contains matched files only" "app_1.csv app_2.csv app_3 x.csv" \
+    "$(tar -tzf "$d"/backups/app_backup_*.tar.gz | sort | tr '\n' ' ' | sed 's/ $//')"
+check "glob manifest records source kind" "glob" "$(awk -F= '$1=="SOURCE_KIND"{print $2}' "$d"/backups/app_backup_*.tar.gz.manifest)"
+echo changed >"$d/data/app_1.csv"
+out=$(SOURCE_DIR="$d/data/app_*.csv" run_case "$d" --restore-latest --yes); rc=$?
+check "glob partial restore exits 0" "0" "$rc"
+check "glob partial restore content" "one" "$(cat "$d/data/app_1.csv")"
+check "glob partial restore keeps non-matched file" "other" "$(cat "$d/data/other.txt")"
+snap=$(ls -1 "$d"/backups/app_backup_before_restore_*.tar.gz | head -n 1)
+check "glob partial snapshot contains only matched files" "app_1.csv app_2.csv app_3 x.csv" \
+    "$(tar -tzf "$snap" | sort | tr '\n' ' ' | sed 's/ $//')"
+out=$(SOURCE_DIR="$d/data/nomatch_*.csv" run_case "$d"); rc=$?
+check "glob pattern with no matches fails" "1" "$rc"
+check "no-match error explains the pattern" "1" "$(printf '%s\n' "$out" | grep -c 'source pattern matches no files')"
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+if command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+    mkdir -p "$d/data/cache"
+    echo c >"$d/data/cache/x"
+    out=$(ARCHIVE_FORMAT=zip EXCLUDE_PATTERNS="cache" run_case "$d"); rc=$?
+    check "zip backup exits 0" "0" "$rc"
+    check "zip archive has .zip extension" "1" "$(count_files "$d"/backups/app_backup_*.zip)"
+    check "zip archive root is the source basename" "data/" "$(unzip -Z1 "$d"/backups/app_backup_*.zip | head -n 1)"
+    check "zip checksum sidecar exists" "1" "$(count_files "$d"/backups/*.zip.sha256)"
+    check "zip manifest records format" "zip" "$(awk -F= '$1=="ARCHIVE_FORMAT"{print $2}' "$d"/backups/app_backup_*.zip.manifest)"
+    check "zip exclude pattern applied" "0" "$(unzip -Z1 "$d"/backups/app_backup_*.zip | grep -c 'cache')"
+    out=$(ARCHIVE_FORMAT=zip run_case "$d" --verify); rc=$?
+    check "zip --verify passes" "0" "$rc"
+    check "zip --verify prints OK" "1" "$(printf '%s\n' "$out" | grep -c '^OK ')"
+    out=$(ARCHIVE_FORMAT=zip run_case "$d" --list); rc=$?
+    check "zip --list shows archive contents" "1" "$(printf '%s\n' "$out" | grep -c 'data/a.txt')"
+    out=$(ARCHIVE_FORMAT=zip run_case "$d" --restore-latest --target-dir "$d/zout" --yes); rc=$?
+    check "zip restore exits 0" "0" "$rc"
+    check "zip restore content" "v1" "$(cat "$d/zout/a.txt" 2>/dev/null)"
+    check "zip restore nested content" "v2" "$(cat "$d/zout/sub/b.txt" 2>/dev/null)"
+    out=$(COMPRESSOR=zip BACKUP_DIR="$d/backups2" LOG_DIR="$d/logs2" run_case "$d"); rc=$?
+    check "COMPRESSOR=zip shorthand creates a zip archive" "1" "$(count_files "$d"/backups2/app_backup_*.zip)"
+else
+    ok "zip not installed, skipped"
+fi
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+if command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+    echo one >"$d/data/app_1.csv"
+    echo two >"$d/data/app_2.csv"
+    echo other >"$d/data/other.txt"
+    out=$(ARCHIVE_FORMAT=zip SOURCE_DIR="$d/data/app_*.csv" run_case "$d"); rc=$?
+    check "zip glob backup exits 0" "0" "$rc"
+    check "zip glob archive contains matched files only" "app_1.csv app_2.csv" \
+        "$(unzip -Z1 "$d"/backups/app_backup_*.zip | sort | tr '\n' ' ' | sed 's/ $//')"
+    echo changed >"$d/data/app_1.csv"
+    out=$(ARCHIVE_FORMAT=zip SOURCE_DIR="$d/data/app_*.csv" run_case "$d" --restore-latest --yes); rc=$?
+    check "zip glob partial restore exits 0" "0" "$rc"
+    check "zip glob partial restore content" "one" "$(cat "$d/data/app_1.csv")"
+    check "zip glob partial restore keeps sibling" "other" "$(cat "$d/data/other.txt")"
+else
+    ok "zip not installed, skipped"
+fi
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
+if command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+    ln -s /etc/passwd "$d/data/badlink"
+    out=$(ARCHIVE_FORMAT=zip run_case "$d"); rc=$?
+    check "zip backup with a symlink succeeds" "0" "$rc"
+    out=$(ARCHIVE_FORMAT=zip run_case "$d" --restore-latest --target-dir "$d/zoutbad" --yes); rc=$?
+    check "zip restore refuses absolute symlink targets" "1" "$rc"
+    check "zip member validation error is reported" "1" "$(printf '%s\n' "$out" | grep -c 'unsafe link target')"
+else
+    ok "zip not installed, skipped"
+fi
+
+# ----------------------------------------------------------------------------
+N=$((N + 1)); d=$(new_env)
 out=$(SOURCE_DIR=/ run_case "$d"); rc=$?
 check "backup of / is refused" "1" "$rc"
 

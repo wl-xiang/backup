@@ -38,7 +38,11 @@ Modes (mutually exclusive; default when no mode option is given is backup):
   --restore-latest       Restore the latest usable backup archive into
                          SOURCE_DIR. Unreadable archives and archives whose
                          checksum does not match are skipped with a warning
-                         and the next older one is used.
+                         and the next older one is used. Archives from a
+                         single-file / glob source are merged into their
+                         parent directory (or --target-dir) without deleting
+                         unrelated files; directory archives replace the
+                         target directory.
   --restore-file FILE    Restore a specific archive (absolute path, or
                          relative to the current working directory).
   --verify               Fully read the newest archive and check its checksum
@@ -67,7 +71,9 @@ Configuration (system env > .env file > built-in defaults):
   STOP_COMMAND    Command to stop the service before backup/restore.  (optional)
   START_COMMAND   Command to start the service after backup/restore. (required
                   when STOP_COMMAND is set)
-  SOURCE_DIR      Directory to back up / restore into.                (required)
+  SOURCE_DIR      Path to back up / restore: a directory, a single file,
+                  or a file pattern with a simple '*' wildcard in the
+                  basename, e.g. /path/to/target/app_*.csv.            (required)
   BACKUP_DIR      Directory where archives are written.               (required)
   PRE_BACKUP_COMMAND / _1..10    Hooks run after the lock, before the service
                   stop (e.g. database dump).                         (optional)
@@ -97,7 +103,9 @@ Configuration (system env > .env file > built-in defaults):
   STRICT_TAR      1 = discard archives when tar reports non-trivial messages.
                   Default: 0 (tar exit 1 with readable archive is kept; exit 2
                   always fails).
-  COMPRESSOR      gzip (default), pigz, zstd or none.
+  ARCHIVE_FORMAT  Archive format: tgz (default, tar+gzip; respects
+                  COMPRESSOR) or zip. zip requires zip and unzip in PATH.
+  COMPRESSOR      gzip (default), pigz, zstd or none (tgz format only).
   GPG_RECIPIENT   Encrypt every archive with this GPG recipient.
   GPG_PASSPHRASE_FILE  Encrypt/decrypt archives symmetrically with this file.
   EXCLUDE_FILE    File with one exclude pattern per line.
@@ -172,6 +180,7 @@ MODE_SET=0
 RESTORE_FILE=""
 RESTORE_LATEST=0
 TARGET_DIR=""
+TARGET_DIR_GIVEN=0
 ASSUME_YES=0
 QUIET=0
 VERIFY_ALL=0
@@ -234,10 +243,11 @@ while [ $# -gt 0 ]; do
         --target-dir)
             [ $# -lt 2 ] && { printf 'error: --target-dir requires a value\n' >&2; exit 2; }
             [ -n "$2" ] || { printf 'error: --target-dir requires a non-empty value\n' >&2; exit 2; }
-            TARGET_DIR="$2"; shift 2 ;;
+            TARGET_DIR="$2"; TARGET_DIR_GIVEN=1; shift 2 ;;
         --target-dir=*)
             TARGET_DIR="${1#--target-dir=}"
             [ -n "$TARGET_DIR" ] || { printf 'error: --target-dir requires a non-empty value\n' >&2; exit 2; }
+            TARGET_DIR_GIVEN=1
             shift ;;
         -y|--yes)
             ASSUME_YES=1; shift ;;
@@ -267,7 +277,7 @@ ALLOW_TOP_LEVEL_RESTORE ALLOW_SYSTEM_DIR_RESTORE ALLOW_BACKUP_INSIDE_SOURCE ALLO
 STRICT_HOOKS MAX_BACKUP_AGE_DAYS MAX_BACKUP_TOTAL_MB RETENTION_VERIFY \
 EXCLUDE_FILE EXCLUDE_PATTERNS ONE_FILE_SYSTEM PRESERVE_XATTRS \
 SYNC_TARGETS SYNC_REQUIRED GPG_RECIPIENT GPG_PASSPHRASE_FILE \
-COMPRESSOR MANAGE_SERVICE_FOR_TARGET MAX_BACKUP_AGE_HOURS"
+COMPRESSOR ARCHIVE_FORMAT MANAGE_SERVICE_FOR_TARGET MAX_BACKUP_AGE_HOURS"
 _n=1
 while [ "$_n" -le "$HOOK_MAX" ]; do
     CONFIG_VARS="$CONFIG_VARS PRE_BACKUP_COMMAND_${_n} POST_BACKUP_COMMAND_${_n} \
@@ -276,7 +286,8 @@ PRE_RESTORE_COMMAND_${_n} POST_RESTORE_COMMAND_${_n} ON_FAILURE_COMMAND_${_n}"
 done
 unset _n
 ALIASES="STOP_COMMAND:STOP_CMD START_COMMAND:START_CMD SOURCE_DIR:SRC_DIR \
-PRE_BACKUP_COMMAND:PRE_BACKUP_CMD POST_BACKUP_COMMAND:POST_BACKUP_CMD"
+PRE_BACKUP_COMMAND:PRE_BACKUP_CMD POST_BACKUP_COMMAND:POST_BACKUP_CMD \
+ARCHIVE_FORMAT:COMPRESS_FORMAT"
 ALLOWED_VARS=" $CONFIG_VARS "
 for _pair in $ALIASES; do
     ALLOWED_VARS="$ALLOWED_VARS${_pair#*:} "
@@ -380,6 +391,18 @@ for _pair in $ALIASES; do
 done
 unset _pair _full _short ALIASES
 
+# Archive format: tgz (default) or zip. COMPRESSOR=zip/tgz is accepted as a
+# shorthand when ARCHIVE_FORMAT is not set.
+case "${COMPRESSOR:-gzip}" in
+    zip)
+        [ -n "${ARCHIVE_FORMAT:-}" ] || ARCHIVE_FORMAT=zip
+        COMPRESSOR=gzip ;;
+    tgz)
+        [ -n "${ARCHIVE_FORMAT:-}" ] || ARCHIVE_FORMAT=tgz
+        COMPRESSOR=gzip ;;
+esac
+: "${ARCHIVE_FORMAT:=tgz}"
+
 # canonicalize_path DIR BASE: resolve DIR against BASE and collapse '.', '..'
 # and duplicate separators lexically (path need not exist).
 canonicalize_path() {
@@ -404,13 +427,29 @@ canonicalize_path() {
     printf '%s' "${_out:-/}"
 }
 
-# resolve_physical DIR: resolve an existing directory to its physical path so
-# that a symlinked SOURCE_DIR/BACKUP_DIR is handled correctly.
+# resolve_physical PATH: resolve an existing directory (or the parent
+# directory of a file / glob pattern) to its physical path so that symlinks
+# in SOURCE_DIR/BACKUP_DIR are handled correctly.
 resolve_physical() {
-    if [ -d "$1" ]; then
-        (cd -P "$1" 2>/dev/null && pwd) || printf '%s' "$1"
+    local _rp_in="$1" _rp_dir _rp_base _rp_pdir _rp_target
+    if [ -d "$_rp_in" ]; then
+        (cd -P "$_rp_in" 2>/dev/null && pwd) || printf '%s' "$_rp_in"
+        return 0
+    fi
+    _rp_dir=$(dirname "$_rp_in")
+    _rp_base=$(basename "$_rp_in")
+    if [ -d "$_rp_dir" ]; then
+        _rp_pdir=$(cd -P "$_rp_dir" 2>/dev/null && pwd) || _rp_pdir="$_rp_dir"
+        if [ -L "$_rp_in" ] && [ -e "$_rp_in" ] && command -v readlink >/dev/null 2>&1; then
+            _rp_target=$(readlink -f "$_rp_in" 2>/dev/null)
+            if [ -n "$_rp_target" ]; then
+                printf '%s' "$_rp_target"
+                return 0
+            fi
+        fi
+        printf '%s/%s' "${_rp_pdir%/}" "$_rp_base"
     else
-        printf '%s' "$1"
+        printf '%s' "$_rp_in"
     fi
 }
 
@@ -529,12 +568,20 @@ encryption_enabled() {
     [ -n "${GPG_RECIPIENT:-}" ] || [ -n "${GPG_PASSPHRASE_FILE:-}" ]
 }
 
-# Archive name extension derived from COMPRESSOR and encryption settings.
-case "$COMPRESSOR" in
-    gzip|pigz) ARCHIVE_BASE_EXT=".tar.gz" ;;
-    zstd)      ARCHIVE_BASE_EXT=".tar.zst" ;;
-    none)      ARCHIVE_BASE_EXT=".tar" ;;
-    *)         ARCHIVE_BASE_EXT=".tar.gz" ;;
+# Archive name extension derived from ARCHIVE_FORMAT, COMPRESSOR and
+# encryption settings.
+case "$ARCHIVE_FORMAT" in
+    zip)
+        ARCHIVE_BASE_EXT=".zip" ;;
+    tgz)
+        case "$COMPRESSOR" in
+            gzip|pigz) ARCHIVE_BASE_EXT=".tar.gz" ;;
+            zstd)      ARCHIVE_BASE_EXT=".tar.zst" ;;
+            none)      ARCHIVE_BASE_EXT=".tar" ;;
+            *)         ARCHIVE_BASE_EXT=".tar.gz" ;;
+        esac ;;
+    *)
+        ARCHIVE_BASE_EXT=".tar.gz" ;;
 esac
 if encryption_enabled; then
     ARCHIVE_EXT="${ARCHIVE_BASE_EXT}.gpg"
@@ -563,6 +610,10 @@ validate_config_common() {
         quick|full) ;;
         *) die "RETENTION_VERIFY must be quick or full (got: $RETENTION_VERIFY)" ;;
     esac
+    case "$ARCHIVE_FORMAT" in
+        tgz|zip) ;;
+        *) die "ARCHIVE_FORMAT must be tgz or zip (got: $ARCHIVE_FORMAT)" ;;
+    esac
     case "$COMPRESSOR" in
         gzip|pigz|zstd|none) ;;
         *) die "COMPRESSOR must be gzip, pigz, zstd or none (got: $COMPRESSOR)" ;;
@@ -586,14 +637,19 @@ validate_config_common() {
             [ -f "$GPG_PASSPHRASE_FILE" ] || die "GPG_PASSPHRASE_FILE does not exist: $GPG_PASSPHRASE_FILE"
         fi
     fi
-    if [ "$COMPRESSOR" = pigz ] && ! command -v pigz >/dev/null 2>&1; then
-        die "COMPRESSOR=pigz requires pigz in PATH"
-    fi
-    if [ "$COMPRESSOR" = zstd ] && ! command -v zstd >/dev/null 2>&1; then
-        die "COMPRESSOR=zstd requires zstd in PATH"
-    fi
-    if [ "$COMPRESSOR" != gzip ] && [ "$COMPRESSOR" != none ] && [ "$TAR_IS_GNU" != 1 ]; then
-        die "COMPRESSOR=$COMPRESSOR requires GNU tar"
+    if [ "$ARCHIVE_FORMAT" = zip ]; then
+        command -v zip >/dev/null 2>&1 || die "ARCHIVE_FORMAT=zip requires zip in PATH"
+        command -v unzip >/dev/null 2>&1 || die "ARCHIVE_FORMAT=zip requires unzip in PATH"
+    else
+        if [ "$COMPRESSOR" = pigz ] && ! command -v pigz >/dev/null 2>&1; then
+            die "COMPRESSOR=pigz requires pigz in PATH"
+        fi
+        if [ "$COMPRESSOR" = zstd ] && ! command -v zstd >/dev/null 2>&1; then
+            die "COMPRESSOR=zstd requires zstd in PATH"
+        fi
+        if [ "$COMPRESSOR" != gzip ] && [ "$COMPRESSOR" != none ] && [ "$TAR_IS_GNU" != 1 ]; then
+            die "COMPRESSOR=$COMPRESSOR requires GNU tar"
+        fi
     fi
     if [ -n "$SYNC_TARGETS" ]; then
         command -v rsync >/dev/null 2>&1 || die "SYNC_TARGETS requires rsync in PATH"
@@ -708,6 +764,7 @@ write_manifest() {
         printf 'FORMAT=1\n'
         printf 'HOSTNAME=%s\n' "$(hostname 2>/dev/null || uname -n 2>/dev/null || printf unknown)"
         printf 'SOURCE_DIR=%s\n' "$SOURCE_DIR"
+        printf 'SOURCE_KIND=%s\n' "${SRC_KIND:-dir}"
         printf 'ARCHIVE=%s\n' "$(basename "$file")"
         printf 'TIMESTAMP_LOCAL=%s\n' "$(date +%Y%m%d_%H%M%S)"
         printf 'TIMESTAMP_UTC=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u 2>/dev/null || printf unknown)"
@@ -716,6 +773,7 @@ write_manifest() {
         printf 'ARCHIVE_KB=%s\n' "${size_kb:-0}"
         printf 'DURATION_SECONDS=%s\n' "${duration:-0}"
         printf 'TAR_RC=%s\n' "${tar_rc:-0}"
+        printf 'ARCHIVE_FORMAT=%s\n' "$ARCHIVE_FORMAT"
         printf 'COMPRESSOR=%s\n' "$COMPRESSOR"
         printf 'ENCRYPTED=%s\n' "$enc"
     } >"$tmp"
@@ -891,6 +949,21 @@ detect_compression() {
     esac
 }
 
+# detect_archive_format FILE: detect tar vs zip from the file header magic,
+# falling back to the extension for empty/unknown files.
+detect_archive_format() {
+    local magic
+    magic=$(dd if="$1" bs=1 count=4 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')
+    case "$magic" in
+        504b0304*|504b0506*|504b0708*) printf 'zip' ;;
+        *)
+            case "$1" in
+                *.zip|*.zip.*) printf 'zip' ;;
+                *)             printf 'tar' ;;
+            esac ;;
+    esac
+}
+
 
 gpg_encrypt_file() {
     local in="$1" out="$2"
@@ -1020,17 +1093,86 @@ tar_extract_stdout_bg() {
     return $_rc
 }
 
+unzip_list_bg() {
+    local out="$1" file="$2"
+    unzip -Z1 "$file" >"$out" 2>>"${LOG_FILE:-/dev/null}" 9>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null
+    _rc=$?
+    CHILD_PID=""
+    return $_rc
+}
+
+unzip_verbose_bg() {
+    local out="$1" file="$2"
+    unzip -Z -l "$file" >"$out" 2>>"${LOG_FILE:-/dev/null}" 9>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null
+    _rc=$?
+    CHILD_PID=""
+    return $_rc
+}
+
+unzip_long_bg() {
+    local out="$1" file="$2"
+    unzip -l "$file" >"$out" 2>>"${LOG_FILE:-/dev/null}" 9>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null
+    _rc=$?
+    CHILD_PID=""
+    return $_rc
+}
+
+unzip_test_bg() {
+    local file="$1"
+    unzip -qq -t "$file" >/dev/null 2>>"${LOG_FILE:-/dev/null}" 9>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null
+    _rc=$?
+    CHILD_PID=""
+    return $_rc
+}
+
+unzip_extract_bg() {
+    local file="$1" dest="$2"
+    unzip -qq -o "$file" -d "$dest" >/dev/null 2>>"${LOG_FILE:-/dev/null}" 9>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null
+    _rc=$?
+    CHILD_PID=""
+    return $_rc
+}
+
+zip_create_bg() {
+    local _zbase="$1"
+    shift
+    ( cd "$_zbase" && zip "$@" ) 2>>"${LOG_FILE:-/dev/null}" 9>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" 2>/dev/null
+    _rc=$?
+    CHILD_PID=""
+    return $_rc
+}
+
 is_plain_archive_readable() {
-    tar_list_bg /dev/null "$1"
+    if [ "$(detect_archive_format "$1")" = zip ]; then
+        unzip_list_bg /dev/null "$1"
+    else
+        tar_list_bg /dev/null "$1"
+    fi
 }
 
 list_plain_to() {
-    tar_list_bg "$1" "$2"
+    if [ "$(detect_archive_format "$2")" = zip ]; then
+        unzip_list_bg "$1" "$2"
+    else
+        tar_list_bg "$1" "$2"
+    fi
 }
 
 is_archive_readable() {
     prepare_plain_archive "$1" || return 1
-    tar_list_bg /dev/null "$PLAIN_FILE"
+    list_plain_to /dev/null "$PLAIN_FILE"
     _r=$?
     cleanup_plain_archive
     return $_r
@@ -1039,7 +1181,7 @@ is_archive_readable() {
 list_archive_to() {
     local out="$1" file="$2"
     prepare_plain_archive "$file" || return 1
-    tar_list_bg "$out" "$PLAIN_FILE"
+    list_plain_to "$out" "$PLAIN_FILE"
     _r=$?
     cleanup_plain_archive
     return $_r
@@ -1048,7 +1190,11 @@ list_archive_to() {
 list_archive_verbose() {
     local file="$1" out="$RUN_TMP_DIR/verbose.$$"
     prepare_plain_archive "$file" || return 1
-    tar_verbose_bg "$out" "$PLAIN_FILE"
+    if [ "$(detect_archive_format "$PLAIN_FILE")" = zip ]; then
+        unzip_verbose_bg "$out" "$PLAIN_FILE"
+    else
+        tar_verbose_bg "$out" "$PLAIN_FILE"
+    fi
     _r=$?
     cleanup_plain_archive
     [ "$_r" -eq 0 ] && cat "$out"
@@ -1059,7 +1205,11 @@ list_archive_verbose() {
 extract_archive() {
     local file="$1" dest="$2"
     prepare_plain_archive "$file" || return 1
-    tar_extract_bg "$PLAIN_FILE" "$dest"
+    if [ "$(detect_archive_format "$PLAIN_FILE")" = zip ]; then
+        unzip_extract_bg "$PLAIN_FILE" "$dest"
+    else
+        tar_extract_bg "$PLAIN_FILE" "$dest"
+    fi
     _r=$?
     cleanup_plain_archive
     return $_r
@@ -1068,37 +1218,51 @@ extract_archive() {
 verify_full_read() {
     local file="$1"
     prepare_plain_archive "$file" || return 1
-    tar_extract_stdout_bg "$PLAIN_FILE"
+    if [ "$(detect_archive_format "$PLAIN_FILE")" = zip ]; then
+        unzip_test_bg "$PLAIN_FILE"
+    else
+        tar_extract_stdout_bg "$PLAIN_FILE"
+    fi
     _r=$?
     cleanup_plain_archive
     return $_r
 }
 
 estimate_extract_kb() {
-    local file="$1" out="$RUN_TMP_DIR/tv.$$" kb
+    local file="$1" out="$RUN_TMP_DIR/tv.$$" kb fmt
     prepare_plain_archive "$file" || return 1
-    tar_verbose_bg "$out" "$PLAIN_FILE"
+    fmt=$(detect_archive_format "$PLAIN_FILE")
+    if [ "$fmt" = zip ]; then
+        unzip_long_bg "$out" "$PLAIN_FILE"
+    else
+        tar_verbose_bg "$out" "$PLAIN_FILE"
+    fi
     _r=$?
     cleanup_plain_archive
     kb=""
     if [ "$_r" -eq 0 ] && [ -f "$out" ]; then
-        kb=$(awk '{s+=$3} END{print s+0}' "$out" 2>/dev/null)
+        if [ "$fmt" = zip ]; then
+            kb=$(awk '
+                /^---------/ { body = !body; next }
+                body && NF >= 4 { s += $1 }
+                END { print s + 0 }' "$out" 2>/dev/null)
+        else
+            kb=$(awk '{s+=$3} END{print s+0}' "$out" 2>/dev/null)
+        fi
     fi
     rm -f "$out" 2>/dev/null
     [ -n "$kb" ] || kb=0
     printf '%s' "$kb"
 }
 
-# validate_archive_members FILE: refuse absolute/traversal member names,
+# validate_tar_members FILE: refuse absolute/traversal member names,
 # device/fifo entries, and absolute or escaping symlink/hardlink targets.
-validate_archive_members() {
+validate_tar_members() {
     local file="$1" names="$RUN_TMP_DIR/names.$$" tv="$RUN_TMP_DIR/tv.$$" n bad=0
-    prepare_plain_archive "$file" || return 1
-    tar_list_bg "$names" "$PLAIN_FILE"
+    tar_list_bg "$names" "$file"
     _r1=$?
-    tar_verbose_bg "$tv" "$PLAIN_FILE"
+    tar_verbose_bg "$tv" "$file"
     _r2=$?
-    cleanup_plain_archive
     if [ "$_r1" -ne 0 ] || [ "$_r2" -ne 0 ]; then
         rm -f "$names" "$tv" 2>/dev/null
         log_error "cannot read archive members: $file"
@@ -1137,22 +1301,115 @@ validate_archive_members() {
     return "$bad"
 }
 
-create_archive() {
-    local src="$1" out="$2"
-    shift 2
-    tar "$@" -C "$(dirname "$src")" "$(basename "$src")" 2>>"${LOG_FILE:-/dev/null}" 9>&-
+# validate_zip_members FILE: same safety rules as tar, adapted to zip.
+validate_zip_members() {
+    local file="$1" names="$RUN_TMP_DIR/names.$$" tv="$RUN_TMP_DIR/tv.$$"
+    local links="$RUN_TMP_DIR/links.$$" n link bad=0
+    unzip_list_bg "$names" "$file"
+    _r1=$?
+    unzip_verbose_bg "$tv" "$file"
+    _r2=$?
+    if [ "$_r1" -ne 0 ] || [ "$_r2" -ne 0 ]; then
+        rm -f "$names" "$tv" "$links" 2>/dev/null
+        log_error "cannot read archive members: $file"
+        return 1
+    fi
+    while IFS= read -r n; do
+        case "$n" in
+            /*|..|../*|*/..|*/../*)
+                log_error "archive contains unsafe member path: $n"
+                bad=1; break ;;
+        esac
+    done <"$names"
+    if [ "$bad" -eq 0 ]; then
+        if awk 'substr($0, 1, 1) ~ /[bcp]/ && $3 == "unx" { print; exit 1 }' "$tv" \
+            | grep -q .; then
+            log_error "archive contains unsupported member type (device/fifo): $file"
+            bad=1
+        fi
+    fi
+    if [ "$bad" -eq 0 ]; then
+        awk '
+            substr($0, 1, 1) == "l" {
+                line = $0
+                for (i = 0; i < 9; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", line)
+                sub(/^[[:space:]]+/, "", line)
+                if (line != "") print line
+            }' "$tv" >"$links" 2>/dev/null
+        while IFS= read -r n; do
+            [ -n "$n" ] || continue
+            link=$(unzip -p "$file" "$n" 2>/dev/null)
+            case "$link" in
+                /*|..|../*|*/..|*/../*)
+                    log_error "archive contains unsafe link target: $n"
+                    bad=1; break ;;
+            esac
+        done <"$links"
+    fi
+    rm -f "$names" "$tv" "$links" 2>/dev/null
+    return "$bad"
 }
 
-# make_archive SRC OUT: atomically create, verify and finalize an archive.
-# Sets ARCHIVE_ENTRIES, ARCHIVE_SIZE_KB and ARCHIVE_TAR_RC.
-make_archive() {
-    local src="$1" out="$2" bn part plain tar_out rc lst vrc entries size_kb start nerr
-    bn=$(basename "$src")
-    part="$out.part.$$"
-    plain=""
-    set -- # tar option list
-    [ -z "${_rel_backup:-}" ] || set -- "$@" "--exclude=${bn}/${_rel_backup}" "--exclude=${bn}/${_rel_backup}/*"
-    [ -z "${_rel_log:-}" ] || set -- "$@" "--exclude=${bn}/${_rel_log}" "--exclude=${bn}/${_rel_log}/*"
+# validate_archive_members FILE: dispatch to the format-specific validator.
+validate_archive_members() {
+    local file="$1" fmt
+    prepare_plain_archive "$file" || return 1
+    fmt=$(detect_archive_format "$PLAIN_FILE")
+    if [ "$fmt" = zip ]; then
+        validate_zip_members "$PLAIN_FILE"
+    else
+        validate_tar_members "$PLAIN_FILE"
+    fi
+    _r=$?
+    cleanup_plain_archive
+    return $_r
+}
+
+# add_zip_exclude_pattern PATTERN: translate a tar-style exclude pattern to
+# zip -x patterns (a bare name matches any path component, like tar).
+add_zip_exclude_pattern() {
+    local _zp="$1"
+    while :; do
+        case "$_zp" in
+            */) _zp="${_zp%/}" ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$_zp" ] || return 0
+    case "$_zp" in
+        /*)
+            _zp="${_zp#/}"
+            printf '%s\n' "$_zp" "$_zp/*" ;;
+        *)
+            printf '%s\n' "$_zp" "$_zp/*" "*/$_zp" "*/$_zp/*" ;;
+    esac
+}
+
+write_zip_exclude_patterns() {
+    local _out="$1" _line
+    : >"$_out" || die "cannot create exclude list"
+    if [ "$SRC_KIND" = dir ]; then
+        if [ -n "${_rel_backup:-}" ]; then
+            printf '%s\n' "${SRC_MEMBER}/${_rel_backup}" "${SRC_MEMBER}/${_rel_backup}/*" >>"$_out"
+        fi
+        if [ -n "${_rel_log:-}" ]; then
+            printf '%s\n' "${SRC_MEMBER}/${_rel_log}" "${SRC_MEMBER}/${_rel_log}/*" >>"$_out"
+        fi
+    fi
+    if [ -n "${EXCLUDE_COMBINED_FILE:-}" ] && [ -f "$EXCLUDE_COMBINED_FILE" ]; then
+        while IFS= read -r _line; do
+            add_zip_exclude_pattern "$_line" >>"$_out"
+        done <"$EXCLUDE_COMBINED_FILE"
+    fi
+}
+
+tar_create_archive() {
+    local _out="$1" _m
+    set --
+    if [ "$SRC_KIND" = dir ]; then
+        [ -z "${_rel_backup:-}" ] || set -- "$@" "--exclude=${SRC_MEMBER}/${_rel_backup}" "--exclude=${SRC_MEMBER}/${_rel_backup}/*"
+        [ -z "${_rel_log:-}" ] || set -- "$@" "--exclude=${SRC_MEMBER}/${_rel_log}" "--exclude=${SRC_MEMBER}/${_rel_log}/*"
+    fi
     [ -z "${EXCLUDE_COMBINED_FILE:-}" ] || set -- "$@" "--exclude-from=${EXCLUDE_COMBINED_FILE}"
     if [ "$TAR_IS_GNU" = 1 ] && [ "$PRESERVE_XATTRS" = 1 ]; then
         set -- "$@" --acls --xattrs --sparse
@@ -1160,58 +1417,101 @@ make_archive() {
     if [ "$TAR_IS_GNU" = 1 ] && [ "$ONE_FILE_SYSTEM" = 1 ]; then
         set -- "$@" --one-file-system
     fi
+    set -- "$@" -C "$SRC_BASE" --
+    while IFS= read -r _m; do
+        [ -n "$_m" ] || continue
+        set -- "$@" "$_m"
+    done <"$SRC_MEMBERS_FILE"
+    case "$COMPRESSOR" in
+        gzip) tar_create_bg -zcf "$_out" "$@" ;;
+        pigz) tar_create_bg --use-compress-program=pigz -cf "$_out" "$@" ;;
+        zstd) tar_create_bg --use-compress-program=zstd -cf "$_out" "$@" ;;
+        none) tar_create_bg -cf "$_out" "$@" ;;
+        *)    tar_create_bg -zcf "$_out" "$@" ;;
+    esac
+}
+
+zip_create_archive() {
+    local _out="$1" _m _excl
+    _excl="$RUN_TMP_DIR/zip_excl.$$"
+    write_zip_exclude_patterns "$_excl"
+    set -- -q -r -y "$_out"
+    if [ -s "$_excl" ]; then
+        set -- "$@" -x
+        while IFS= read -r _m; do
+            [ -n "$_m" ] || continue
+            set -- "$@" "$_m"
+        done <"$_excl"
+    fi
+    set -- "$@" --
+    while IFS= read -r _m; do
+        [ -n "$_m" ] || continue
+        set -- "$@" "$_m"
+    done <"$SRC_MEMBERS_FILE"
+    rm -f "$_excl" 2>/dev/null
+    zip_create_bg "$SRC_BASE" "$@"
+}
+
+# make_archive OUT: atomically create, verify and finalize an archive from the
+# resolved source globals (SRC_KIND, SRC_BASE, SRC_MEMBERS_FILE).
+# Sets ARCHIVE_ENTRIES, ARCHIVE_SIZE_KB and ARCHIVE_TAR_RC.
+make_archive() {
+    local out="$1" part plain tool_out rc lst vrc entries size_kb start nerr
+    part="$out.part.$$"
+    plain=""
+    if [ -z "${SRC_MEMBERS_FILE:-}" ] || [ ! -s "$SRC_MEMBERS_FILE" ]; then
+        log_error "no source files to archive"
+        return 1
+    fi
 
     if encryption_enabled; then
         plain="${out}.plain.$$"
-        tar_out="$plain"
+        tool_out="$plain"
         PLAIN_TMP="$plain"
         BACKUP_TMP="$part"
     else
-        tar_out="$part"
+        tool_out="$part"
         BACKUP_TMP="$part"
     fi
 
     start=$(wc -l <"$LOG_FILE" 2>/dev/null | tr -d '[:space:]')
     rc=0
-    set -f
-    case "$COMPRESSOR" in
-        gzip)
-            tar_create_bg -zcf "$tar_out" "$@" -C "$(dirname "$src")" "$bn" || rc=$? ;;
-        pigz)
-            tar_create_bg --use-compress-program=pigz -cf "$tar_out" "$@" -C "$(dirname "$src")" "$bn" || rc=$? ;;
-        zstd)
-            tar_create_bg --use-compress-program=zstd -cf "$tar_out" "$@" -C "$(dirname "$src")" "$bn" || rc=$? ;;
-        none)
-            tar_create_bg -cf "$tar_out" "$@" -C "$(dirname "$src")" "$bn" || rc=$? ;;
-        *)
-            tar_create_bg -zcf "$tar_out" "$@" -C "$(dirname "$src")" "$bn" || rc=$? ;;
-    esac
-    set +f
-    ARCHIVE_TAR_RC="$rc"
-
-    if [ "$rc" -ne 0 ]; then
-        if [ "$rc" -eq 1 ] && [ -f "$tar_out" ] && is_plain_archive_readable "$tar_out"; then
-            nerr=$(count_tar_messages "$start")
-            if [ "$nerr" -gt 0 ] && [ "$STRICT_TAR" = 1 ]; then
-                log_error "tar exited with code $rc and reported $nerr non-trivial message(s); discarding archive (STRICT_TAR=1). See $LOG_FILE"
-                rm -f "$tar_out" "$part" 2>/dev/null
-                PLAIN_TMP=""; BACKUP_TMP=""
-                return 1
-            fi
-            if [ "$nerr" -gt 0 ]; then
-                log_warn "tar exited with code $rc and reported $nerr non-trivial message(s); archive verified OK and is kept (set STRICT_TAR=1 to discard it). See $LOG_FILE"
-            else
-                log_warn "tar exited with code $rc (non-fatal warnings only); archive verified OK and is kept"
-            fi
-        else
-            log_error "tar archive failed (exit code: $rc). See $LOG_FILE"
-            rm -f "$tar_out" "$part" 2>/dev/null
+    if [ "$ARCHIVE_FORMAT" = zip ]; then
+        zip_create_archive "$tool_out" || rc=$?
+        ARCHIVE_TAR_RC="$rc"
+        if [ "$rc" -ne 0 ]; then
+            log_error "zip archive failed (exit code: $rc). See $LOG_FILE"
+            rm -f "$tool_out" "$part" 2>/dev/null
             PLAIN_TMP=""; BACKUP_TMP=""
             return 1
         fi
+    else
+        tar_create_archive "$tool_out" || rc=$?
+        ARCHIVE_TAR_RC="$rc"
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 1 ] && [ -f "$tool_out" ] && is_plain_archive_readable "$tool_out"; then
+                nerr=$(count_tar_messages "$start")
+                if [ "$nerr" -gt 0 ] && [ "$STRICT_TAR" = 1 ]; then
+                    log_error "tar exited with code $rc and reported $nerr non-trivial message(s); discarding archive (STRICT_TAR=1). See $LOG_FILE"
+                    rm -f "$tool_out" "$part" 2>/dev/null
+                    PLAIN_TMP=""; BACKUP_TMP=""
+                    return 1
+                fi
+                if [ "$nerr" -gt 0 ]; then
+                    log_warn "tar exited with code $rc and reported $nerr non-trivial message(s); archive verified OK and is kept (set STRICT_TAR=1 to discard it). See $LOG_FILE"
+                else
+                    log_warn "tar exited with code $rc (non-fatal warnings only); archive verified OK and is kept"
+                fi
+            else
+                log_error "tar archive failed (exit code: $rc). See $LOG_FILE"
+                rm -f "$tool_out" "$part" 2>/dev/null
+                PLAIN_TMP=""; BACKUP_TMP=""
+                return 1
+            fi
+        fi
     fi
 
-    [ -f "$tar_out" ] || {
+    [ -f "$tool_out" ] || {
         log_error "archive was not created: $out"
         PLAIN_TMP=""; BACKUP_TMP=""
         return 1
@@ -1219,14 +1519,14 @@ make_archive() {
 
     # Integrity check and entry count.
     lst="$RUN_TMP_DIR/verify.$$"
-    list_plain_to "$lst" "$tar_out"
+    list_plain_to "$lst" "$tool_out"
     vrc=$?
     entries=""
     [ -f "$lst" ] && entries=$(wc -l <"$lst" 2>/dev/null | tr -d '[:space:]')
     rm -f "$lst" 2>/dev/null
     if [ "$vrc" -ne 0 ] || [ -z "$entries" ] || [ "$entries" -eq 0 ]; then
-        log_error "archive failed integrity check: $tar_out"
-        rm -f "$tar_out" "$part" 2>/dev/null
+        log_error "archive failed integrity check: $tool_out"
+        rm -f "$tool_out" "$part" 2>/dev/null
         PLAIN_TMP=""; BACKUP_TMP=""
         return 1
     fi
@@ -1385,6 +1685,11 @@ STAGING_DIR=""
 CHILD_PID=""
 RESTORE_SWAP_STARTED=0
 RESTORE_SWAP_DONE=0
+PARTIAL_RESTORE_STARTED=0
+PARTIAL_RESTORE_DONE=0
+PARTIAL_TARGET=""
+PARTIAL_OLD_DIR=""
+PARTIAL_PLACED_FILE=""
 
 ensure_service_started() {
     local rc
@@ -1423,6 +1728,7 @@ on_signal() {
 }
 
 on_exit() {
+    local _pn _po _pon
     _exit_rc="${1:-0}"
     [ -z "$BACKUP_TMP" ] || rm -f "$BACKUP_TMP" 2>/dev/null
     [ -z "$PLAIN_TMP" ] || rm -f "$PLAIN_TMP" 2>/dev/null
@@ -1430,6 +1736,30 @@ on_exit() {
     if [ -n "$STAGING_DIR" ]; then
         rm -rf "$STAGING_DIR" 2>/dev/null
         rmdir "$(dirname "$STAGING_DIR")" 2>/dev/null || true
+    fi
+    if [ "$PARTIAL_RESTORE_STARTED" = 1 ] && [ "$PARTIAL_RESTORE_DONE" != 1 ]; then
+        if [ -n "$PARTIAL_PLACED_FILE" ] && [ -f "$PARTIAL_PLACED_FILE" ] \
+            && [ -n "$PARTIAL_OLD_DIR" ] && [ -d "$PARTIAL_OLD_DIR" ]; then
+            while IFS= read -r _pn; do
+                [ -n "$_pn" ] || continue
+                if [ ! -e "$PARTIAL_OLD_DIR/$_pn" ] && [ ! -L "$PARTIAL_OLD_DIR/$_pn" ]; then
+                    rm -f "${PARTIAL_TARGET:?}/$_pn" 2>/dev/null
+                fi
+            done <"$PARTIAL_PLACED_FILE"
+        fi
+        if [ -n "$PARTIAL_OLD_DIR" ] && [ -d "$PARTIAL_OLD_DIR" ]; then
+            for _po in "$PARTIAL_OLD_DIR"/* "$PARTIAL_OLD_DIR"/.[!.]* "$PARTIAL_OLD_DIR"/..?*; do
+                [ -e "$_po" ] || [ -L "$_po" ] || continue
+                _pon=$(basename "$_po")
+                rm -rf "${PARTIAL_TARGET:?}/$_pon" 2>/dev/null
+                mv "$_po" "$PARTIAL_TARGET/$_pon" 2>/dev/null \
+                    || log_error "rollback failed for: $PARTIAL_TARGET/$_pon"
+            done
+            rm -rf "$PARTIAL_OLD_DIR" 2>/dev/null
+        fi
+        log_warn "partial restore interrupted; previous files restored in $PARTIAL_TARGET"
+    elif [ "$PARTIAL_RESTORE_DONE" = 1 ] && [ -n "$PARTIAL_OLD_DIR" ]; then
+        rm -rf "$PARTIAL_OLD_DIR" 2>/dev/null
     fi
     if [ -n "$OLD_SIDE" ] && [ -e "$OLD_SIDE" ]; then
         if [ "$RESTORE_SWAP_STARTED" = 1 ] && [ "$RESTORE_SWAP_DONE" != 1 ]; then
@@ -1476,7 +1806,7 @@ trap 'on_signal 143' TERM
 # ----------------------------------------------------------------------------
 
 guard_restore_target() {
-    local _g_rest
+    local _g_rest _g_partial="${1:-0}"
     [ "$SOURCE_DIR" != "/" ] || die "refusing to restore to root directory"
     case "$SOURCE_DIR" in
         /*/*) ;;
@@ -1495,23 +1825,151 @@ guard_restore_target() {
                         || die "refusing to restore into system directory: $SOURCE_DIR (set ALLOW_SYSTEM_DIR_RESTORE=1 to override)" ;;
             esac ;;
     esac
-    case "$BACKUP_DIR/" in
-        "$SOURCE_DIR"/*) die "refusing to restore into $SOURCE_DIR: it contains BACKUP_DIR ($BACKUP_DIR)" ;;
-    esac
-    case "$LOG_DIR/" in
-        "$SOURCE_DIR"/*) die "refusing to restore into $SOURCE_DIR: it contains LOG_DIR ($LOG_DIR)" ;;
-    esac
+    if [ "$_g_partial" != 1 ]; then
+        case "$BACKUP_DIR/" in
+            "$SOURCE_DIR"/*) die "refusing to restore into $SOURCE_DIR: it contains BACKUP_DIR ($BACKUP_DIR)" ;;
+        esac
+        case "$LOG_DIR/" in
+            "$SOURCE_DIR"/*) die "refusing to restore into $SOURCE_DIR: it contains LOG_DIR ($LOG_DIR)" ;;
+        esac
+    fi
 }
 
 _rel_backup=""
 _rel_log=""
+SRC_KIND=""
+SRC_BASE=""
+SRC_MEMBER=""
+SRC_PATTERN=""
+SRC_MEMBERS_FILE=""
+SOURCE_MATCH_COUNT=0
+
+# config_source_kind: classify the configured SOURCE_DIR (before --target-dir)
+# as dir, file or glob.
+config_source_kind() {
+    case "${CONFIG_SOURCE_DIR:-}" in
+        '') printf 'dir' ;;
+        *'*'*) printf 'glob' ;;
+        *)
+            if [ -f "$CONFIG_SOURCE_DIR" ]; then
+                printf 'file'
+            else
+                printf 'dir'
+            fi ;;
+    esac
+}
+
+# count_source_members: count regular files matched by SRC_PATTERN in SRC_BASE.
+count_source_members() {
+    (
+        cd "$SRC_BASE" 2>/dev/null || exit 1
+        set +f
+        IFS=
+        _c=0
+        for _f in $SRC_PATTERN; do
+            [ -f "$_f" ] || continue
+            _c=$((_c + 1))
+        done
+        printf '%s' "$_c"
+    )
+}
+
+# resolve_source: validate SOURCE_DIR and set SRC_KIND / SRC_BASE / member spec.
+resolve_source() {
+    local _dir _pat _count
+    case "$SOURCE_DIR" in
+        *'*'*)
+            _dir=$(dirname "$SOURCE_DIR")
+            _pat=$(basename "$SOURCE_DIR")
+            case "$_dir" in
+                *'*'*) die "wildcards are only supported in the file name: $SOURCE_DIR" ;;
+            esac
+            [ -d "$_dir" ] || die "source directory does not exist: $_dir"
+            SRC_KIND=glob
+            SRC_BASE=$(resolve_physical "$_dir")
+            SRC_PATTERN="$_pat"
+            SRC_MEMBER=""
+            SOURCE_DIR="${SRC_BASE%/}/$SRC_PATTERN"
+            _count=$(count_source_members)
+            is_uint "$_count" || _count=0
+            [ "$_count" -gt 0 ] || die "source pattern matches no files: $SOURCE_DIR"
+            SOURCE_MATCH_COUNT="$_count"
+            ;;
+        *)
+            if [ -d "$SOURCE_DIR" ]; then
+                SRC_KIND=dir
+                SRC_BASE=$(dirname "$SOURCE_DIR")
+                SRC_MEMBER=$(basename "$SOURCE_DIR")
+                SRC_PATTERN=""
+                SOURCE_MATCH_COUNT=1
+            elif [ -f "$SOURCE_DIR" ]; then
+                SRC_KIND="file"
+                SRC_BASE=$(dirname "$SOURCE_DIR")
+                SRC_MEMBER=$(basename "$SOURCE_DIR")
+                SRC_PATTERN=""
+                SOURCE_MATCH_COUNT=1
+            elif [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
+                die "source is not a regular file or directory: $SOURCE_DIR"
+            else
+                die "source does not exist: $SOURCE_DIR"
+            fi
+            ;;
+    esac
+}
+
+# write_source_members: write the member paths (relative to SRC_BASE) used for
+# archiving into SRC_MEMBERS_FILE.
+write_source_members() {
+    SRC_MEMBERS_FILE="$RUN_TMP_DIR/members.$$"
+    : >"$SRC_MEMBERS_FILE" || die "cannot create source member list"
+    case "$SRC_KIND" in
+        dir|file)
+            printf '%s\n' "$SRC_MEMBER" >>"$SRC_MEMBERS_FILE"
+            ;;
+        glob)
+            (
+                cd "$SRC_BASE" 2>/dev/null || exit 1
+                set +f
+                IFS=
+                for _f in $SRC_PATTERN; do
+                    [ -f "$_f" ] || continue
+                    printf '%s\n' "$_f"
+                done
+            ) >>"$SRC_MEMBERS_FILE" || die "cannot enumerate source files"
+            ;;
+    esac
+    [ -s "$SRC_MEMBERS_FILE" ] || die "no source files matched: $SOURCE_DIR"
+}
+
+# source_size_kb: approximate size of the backup source in KB (best effort).
+source_size_kb() {
+    local _total=0 _kb _m
+    command -v du >/dev/null 2>&1 || return 0
+    case "$SRC_KIND" in
+        dir|file)
+            du -sk "$SOURCE_DIR" 2>/dev/null | awk 'NR==1{print $1}' ;;
+        glob)
+            [ -f "$SRC_MEMBERS_FILE" ] || return 0
+            while IFS= read -r _m; do
+                [ -n "$_m" ] || continue
+                _kb=$(du -sk "$SRC_BASE/$_m" 2>/dev/null | awk 'NR==1{print $1}')
+                is_uint "$_kb" || continue
+                _total=$((_total + _kb))
+            done <"$SRC_MEMBERS_FILE"
+            printf '%s' "$_total" ;;
+    esac
+}
+
 check_nesting() {
-    [ "$SOURCE_DIR" != "/" ] || die "refusing to back up root directory: /"
+    _rel_backup=""; _rel_log=""
     [ "$BACKUP_DIR" != "/" ] || die "BACKUP_DIR must not be /"
     [ "$LOG_DIR" != "/" ] || die "LOG_DIR must not be /"
+    if [ "$SRC_KIND" != dir ]; then
+        return 0
+    fi
+    [ "$SOURCE_DIR" != "/" ] || die "refusing to back up root directory: /"
     [ "$BACKUP_DIR" != "$SOURCE_DIR" ] || die "BACKUP_DIR must not be the same directory as SOURCE_DIR"
     [ "$LOG_DIR" != "$SOURCE_DIR" ] || die "LOG_DIR must not be the same directory as SOURCE_DIR"
-    _rel_backup=""; _rel_log=""
     case "$BACKUP_DIR/" in "$SOURCE_DIR"/*) _rel_backup="${BACKUP_DIR#"$SOURCE_DIR"/}" ;; esac
     case "$LOG_DIR/" in "$SOURCE_DIR"/*) _rel_log="${LOG_DIR#"$SOURCE_DIR"/}" ;; esac
     if { [ -n "$_rel_backup" ] || [ -n "$_rel_log" ]; } && [ "$ALLOW_BACKUP_INSIDE_SOURCE" != 1 ]; then
@@ -1522,7 +1980,7 @@ check_nesting() {
 check_free_space() {
     local need avail extra=0
     command -v df >/dev/null 2>&1 && command -v du >/dev/null 2>&1 || return 0
-    need=$(du -sk "$SOURCE_DIR" 2>/dev/null | awk 'NR==1{print $1}')
+    need=$(source_size_kb)
     avail=$(df -Pk "$BACKUP_DIR" 2>/dev/null | awk 'NR==2{print $4}')
     is_uint "$need" || return 0
     is_uint "$avail" || return 0
@@ -1575,7 +2033,7 @@ list_archive_files() {
     for f in "$BACKUP_DIR"/"${BACKUP_PREFIX}"_backup_*; do
         [ -f "$f" ] || continue
         case "$f" in
-            *.tar.gz|*.tar.zst|*.tar|*.tar.gz.gpg|*.tar.zst.gpg|*.tar.gpg) ;;
+            *.tar.gz|*.tar.zst|*.tar|*.tar.gz.gpg|*.tar.zst.gpg|*.tar.gpg|*.tgz|*.tgz.gpg|*.zip|*.zip.gpg) ;;
             *) continue ;;
         esac
         case "$f" in *before_restore*) continue ;; esac
@@ -1682,14 +2140,21 @@ rsync_bg() {
 
 rsync_staging() {
     set -- -a --delete
-    [ -z "$_rel_backup" ] || set -- "$@" "--exclude=/$_rel_backup"
-    [ -z "$_rel_log" ] || set -- "$@" "--exclude=/$_rel_log"
+    if [ "$SRC_KIND" = dir ]; then
+        [ -z "$_rel_backup" ] || set -- "$@" "--exclude=/$_rel_backup"
+        [ -z "$_rel_log" ] || set -- "$@" "--exclude=/$_rel_log"
+    fi
     [ -z "${EXCLUDE_COMBINED_FILE:-}" ] || set -- "$@" "--exclude-from=$EXCLUDE_COMBINED_FILE"
     if [ "$TAR_IS_GNU" = 1 ] && [ "$PRESERVE_XATTRS" = 1 ]; then
         if rsync --version 2>/dev/null | grep -q 'ACLs'; then set -- "$@" -A; fi
         if rsync --version 2>/dev/null | grep -q 'xattrs'; then set -- "$@" -X; fi
     fi
-    rsync_bg "$@" "$SOURCE_DIR/" "$STAGING_DIR/"
+    if [ "$SRC_KIND" = dir ]; then
+        rsync_bg "$@" "$SOURCE_DIR/" "$STAGING_DIR/"
+    else
+        set -- "$@" "--files-from=$SRC_MEMBERS_FILE"
+        rsync_bg "$@" "$SRC_BASE/" "$STAGING_DIR/"
+    fi
 }
 
 sync_targets() {
@@ -1727,8 +2192,8 @@ fail_backup() {
 }
 
 backup_mode() {
-    local ts file part logf src bn rc nerr start lst entries size_kb start_epoch elapsed
-    local arc_start_epoch arc_elapsed
+    local ts file logf entries size_kb start_epoch elapsed
+    local arc_start_epoch arc_elapsed _stage_name
     RUN_MODE=backup
     detect_sha_tool
     require_vars SOURCE_DIR BACKUP_DIR
@@ -1736,7 +2201,7 @@ backup_mode() {
         die "STOP_COMMAND is set but START_COMMAND is empty; refusing to stop without start"
     fi
     validate_config_common
-    [ -d "$SOURCE_DIR" ] || die "source directory does not exist: $SOURCE_DIR"
+    resolve_source
     check_nesting
 
     ts=$(date +%Y%m%d_%H%M%S)
@@ -1745,7 +2210,9 @@ backup_mode() {
     if [ "$DRY_RUN" -eq 1 ]; then
         log_info "dry-run: backup would run"
         log_info "source      : $SOURCE_DIR"
+        log_info "source kind : $SRC_KIND (${SOURCE_MATCH_COUNT} file(s))"
         log_info "archive     : $file"
+        log_info "format      : $ARCHIVE_FORMAT"
         log_info "compressor  : $COMPRESSOR (extension: $ARCHIVE_EXT)"
         [ -z "$EXCLUDE_FILE" ] || log_info "exclude file: $EXCLUDE_FILE"
         [ -z "$EXCLUDE_PATTERNS" ] || log_info "exclude pats: $EXCLUDE_PATTERNS"
@@ -1760,6 +2227,7 @@ backup_mode() {
     ensure_dir "$LOG_DIR" "log directory"
     setup_run_tmp
     build_exclude_file
+    write_source_members
 
     acquire_lock
     cleanup_stale_artifacts
@@ -1771,7 +2239,9 @@ backup_mode() {
     LOG_FILE="$logf"
     log_info "backup run started (timestamp: $ts)"
     log_info "source      : $SOURCE_DIR"
+    log_info "source kind : $SRC_KIND (${SOURCE_MATCH_COUNT} file(s))"
     log_info "archive     : $file"
+    log_info "format      : $ARCHIVE_FORMAT"
     log_info "log         : $logf"
     [ -n "${STOP_COMMAND:-}" ] || log_info "STOP_COMMAND not set; service lifecycle skipped"
     check_free_space
@@ -1781,13 +2251,17 @@ backup_mode() {
         fail_backup
     fi
 
-    src="$SOURCE_DIR"
     if [ "$STAGING_ENABLED" = 1 ]; then
-        STAGING_DIR="$BACKUP_DIR/.staging/$(basename "$SOURCE_DIR")"
+        if [ "$SRC_KIND" = dir ]; then
+            STAGING_DIR="$BACKUP_DIR/.staging/$(basename "$SOURCE_DIR")"
+        else
+            _stage_name=$(basename "$SRC_BASE")
+            case "$_stage_name" in ''|/) _stage_name=root ;; esac
+            STAGING_DIR="$BACKUP_DIR/.staging/$_stage_name"
+        fi
         mkdir -p "$STAGING_DIR" || die "cannot create staging directory: $STAGING_DIR"
         log_info "pre-syncing to staging (service still running): $STAGING_DIR"
         rsync_staging || die "rsync pre-sync to staging failed"
-        src="$STAGING_DIR"
     fi
 
     if [ -n "${STOP_COMMAND:-}" ]; then
@@ -1801,11 +2275,17 @@ backup_mode() {
             fail_backup
         fi
         ensure_service_started
+        if [ "$SRC_KIND" = dir ]; then
+            SRC_BASE=$(dirname "$STAGING_DIR")
+            SRC_MEMBER=$(basename "$STAGING_DIR")
+        else
+            SRC_BASE="$STAGING_DIR"
+        fi
     fi
 
-    log_info "creating archive from: $src"
+    log_info "creating archive from: $SRC_BASE"
     arc_start_epoch=$(date +%s)
-    if ! make_archive "$src" "$file"; then
+    if ! make_archive "$file"; then
         fail_backup
     fi
     entries="$ARCHIVE_ENTRIES"
@@ -1918,33 +2398,132 @@ rollback_restore() {
     exit 1
 }
 
+# restore_partial_files ARCHIVE: merge the flat files of a single-file / glob
+# backup into SOURCE_DIR without touching unrelated files in that directory.
+restore_partial_files() {
+    local archive="$1" parent tmp names_file old_dir name entries dest nentries
+    parent=$(dirname "$SOURCE_DIR")
+    mkdir -p "$parent" || die "cannot create parent directory: $parent"
+    mkdir -p "$SOURCE_DIR" 2>/dev/null || die "cannot create restore target directory: $SOURCE_DIR"
+    tmp=$(mktemp -d "$parent/.${BACKUP_PREFIX}_restore.XXXXXX" 2>/dev/null) \
+        || die "cannot create temp dir in $parent"
+    RESTORE_TMP="$tmp"
+    if ! extract_archive "$archive" "$tmp"; then
+        log_error "extraction failed. See $LOG_FILE"
+        exit 1
+    fi
+
+    names_file="$RUN_TMP_DIR/partial_names.$$"
+    : >"$names_file" || die "cannot create temp file"
+    nentries=0
+    for entries in "$tmp"/* "$tmp"/.[!.]* "$tmp"/..?*; do
+        [ -e "$entries" ] || [ -L "$entries" ] || continue
+        if [ -d "$entries" ] && [ ! -L "$entries" ]; then
+            log_error "partial archive contains an unexpected directory entry: $(basename "$entries")"
+            exit 1
+        fi
+        nentries=$((nentries + 1))
+        printf '%s\n' "$(basename "$entries")" >>"$names_file"
+    done
+    if [ "$nentries" -eq 0 ]; then
+        log_error "archive is empty"
+        exit 1
+    fi
+
+    old_dir=$(mktemp -d "$parent/.${BACKUP_PREFIX}_restore_old.XXXXXX" 2>/dev/null) \
+        || die "cannot create rollback directory in $parent"
+    PARTIAL_TARGET="$SOURCE_DIR"
+    PARTIAL_OLD_DIR="$old_dir"
+    PARTIAL_PLACED_FILE="$RUN_TMP_DIR/partial_placed.$$"
+    : >"$PARTIAL_PLACED_FILE" || die "cannot create temp file"
+    PARTIAL_RESTORE_STARTED=1
+
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        dest="$SOURCE_DIR/$name"
+        if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+            log_error "refusing to overwrite directory with a file: $dest"
+            exit 1
+        fi
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            if ! mv "$dest" "$old_dir/$name" 2>>"$LOG_FILE"; then
+                log_error "failed to move existing file aside: $dest"
+                exit 1
+            fi
+        fi
+    done <"$names_file"
+
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        if ! mv "$tmp/$name" "$SOURCE_DIR/$name" 2>>"$LOG_FILE"; then
+            log_error "failed to move restored file into place: $name"
+            exit 1
+        fi
+        printf '%s\n' "$name" >>"$PARTIAL_PLACED_FILE"
+    done <"$names_file"
+
+    PARTIAL_RESTORE_DONE=1
+    rm -rf "$old_dir" 2>/dev/null
+    PARTIAL_OLD_DIR=""
+    rm -rf "$tmp" 2>/dev/null
+    RESTORE_TMP=""
+    sync_fs
+}
+
 restore_mode() {
     local ts archive answer option mode parent tmp entries nentries top old_side pre
-    local start_epoch elapsed leftover manage_service=1 need_kb
+    local start_epoch elapsed leftover manage_service need_kb
+    local archive_kind restore_partial config_kind expected_target
+    local names_list snap_members name snap_count
     RUN_MODE=restore
     detect_sha_tool
     require_vars BACKUP_DIR SOURCE_DIR BACKUP_PREFIX
     validate_config_common
     [ -d "$BACKUP_DIR" ] || die "backup directory does not exist: $BACKUP_DIR"
-    guard_restore_target
     if [ -n "${STOP_COMMAND:-}" ] && [ -z "${START_COMMAND:-}" ]; then
         die "STOP_COMMAND is set but START_COMMAND is empty; refusing to stop without start"
     fi
-    if [ "$SOURCE_DIR" != "$CONFIG_SOURCE_DIR" ] && [ "$MANAGE_SERVICE_FOR_TARGET" != 1 ]; then
-        manage_service=0
+
+    setup_run_tmp
+    archive=$(select_archive) || exit $?
+    archive_kind=$(manifest_value "$archive.manifest" SOURCE_KIND)
+    case "$archive_kind" in
+        file|glob) restore_partial=1 ;;
+        *)         restore_partial=0; archive_kind=dir ;;
+    esac
+    config_kind=$(config_source_kind)
+    if [ "$restore_partial" -eq 1 ] && [ "$TARGET_DIR_GIVEN" -eq 0 ]; then
+        case "$config_kind" in
+            file|glob) SOURCE_DIR=$(dirname "$CONFIG_SOURCE_DIR") ;;
+        esac
+    elif [ "$restore_partial" -eq 0 ] && [ "$TARGET_DIR_GIVEN" -eq 0 ]; then
+        case "$config_kind" in
+            file|glob)
+                die "archive is a full directory backup but SOURCE_DIR is not a directory: $CONFIG_SOURCE_DIR (use --target-dir DIR)" ;;
+        esac
     fi
+    guard_restore_target "$restore_partial"
+
+    manage_service=1
+    if [ "$restore_partial" -eq 1 ]; then
+        case "$config_kind" in
+            file|glob) expected_target=$(dirname "$CONFIG_SOURCE_DIR") ;;
+            *)         expected_target="$CONFIG_SOURCE_DIR" ;;
+        esac
+        [ "$SOURCE_DIR" = "$expected_target" ] || manage_service=0
+    else
+        [ "$SOURCE_DIR" = "$CONFIG_SOURCE_DIR" ] || manage_service=0
+    fi
+    [ "$MANAGE_SERVICE_FOR_TARGET" = 1 ] && manage_service=1
 
     if [ "$DRY_RUN" -eq 0 ]; then
         ensure_dir "$LOG_DIR" "log directory"
-        setup_run_tmp
         build_exclude_file
         acquire_lock
         start_epoch=$(date +%s)
         ts=$(unique_timestamp)
         LOG_FILE="$LOG_DIR/${BACKUP_PREFIX}_restore_${ts}.log"
         log_info "restore mode started (timestamp: $ts)"
-    else
-        setup_run_tmp
     fi
 
     for leftover in "$SOURCE_DIR".pre_restore.*; do
@@ -1952,10 +2531,12 @@ restore_mode() {
         die "found leftover from an interrupted restore: $leftover (move or remove it manually before restoring)"
     done
 
-    archive=$(select_archive) || exit $?
     log_info "archive to restore: $archive"
     if [ -f "$archive.manifest" ]; then
         log_info "archive source: $(manifest_value "$archive.manifest" SOURCE_DIR) (created $(manifest_value "$archive.manifest" TIMESTAMP_UTC))"
+    fi
+    if [ "$restore_partial" -eq 1 ]; then
+        log_info "restore mode   : partial merge (source kind: $archive_kind)"
     fi
     validate_archive_members "$archive" || die "archive failed member validation; refusing to restore: $archive"
     check_restore_space "$archive"
@@ -2014,10 +2595,52 @@ restore_mode() {
     if [ "$mode" -eq 2 ]; then
         if [ "$MAX_PRE_RESTORE_SNAPSHOTS" -lt 1 ]; then
             log_warn "MAX_PRE_RESTORE_SNAPSHOTS is 0; skipping the pre-restore snapshot"
+        elif [ "$restore_partial" -eq 1 ]; then
+            names_list="$RUN_TMP_DIR/restore_names.$$"
+            snap_members="$RUN_TMP_DIR/snap_members.$$"
+            snap_count=0
+            if list_archive_to "$names_list" "$archive" && [ -f "$names_list" ]; then
+                : >"$snap_members"
+                while IFS= read -r name; do
+                    [ -n "$name" ] || continue
+                    case "$name" in */*) continue ;; esac
+                    if [ -f "$SOURCE_DIR/$name" ] || [ -L "$SOURCE_DIR/$name" ]; then
+                        printf '%s\n' "$name" >>"$snap_members"
+                        snap_count=$((snap_count + 1))
+                    fi
+                done <"$names_list"
+            fi
+            if [ "$snap_count" -gt 0 ]; then
+                pre="$BACKUP_DIR/${BACKUP_PREFIX}_backup_before_restore_${ts}${ARCHIVE_EXT}"
+                log_info "creating pre-restore backup: $pre"
+                SRC_KIND="glob"
+                [ "$snap_count" -eq 1 ] && SRC_KIND="file"
+                SRC_BASE="$SOURCE_DIR"
+                SRC_MEMBER=""
+                SRC_MEMBERS_FILE="$snap_members"
+                if make_archive "$pre"; then
+                    write_checksum "$pre"
+                    write_manifest "$pre" "$ARCHIVE_ENTRIES" "$ARCHIVE_SIZE_KB" 0 "$ARCHIVE_TAR_RC"
+                    sync_fs
+                    log_info "pre-restore backup created"
+                else
+                    log_error "pre-restore backup failed. See $LOG_FILE"
+                    exit 1
+                fi
+            else
+                log_info "no existing target files to include in the pre-restore snapshot"
+            fi
+            rm -f "$names_list" "$snap_members" 2>/dev/null
         elif [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
             pre="$BACKUP_DIR/${BACKUP_PREFIX}_backup_before_restore_${ts}${ARCHIVE_EXT}"
             log_info "creating pre-restore backup: $pre"
-            if make_archive "$SOURCE_DIR" "$pre"; then
+            SRC_KIND=dir
+            SRC_BASE=$(dirname "$SOURCE_DIR")
+            SRC_MEMBER=$(basename "$SOURCE_DIR")
+            SRC_MEMBERS_FILE="$RUN_TMP_DIR/snapshot_members.$$"
+            printf '%s\n' "$SRC_MEMBER" >"$SRC_MEMBERS_FILE" \
+                || die "cannot create source member list"
+            if make_archive "$pre"; then
                 write_checksum "$pre"
                 write_manifest "$pre" "$ARCHIVE_ENTRIES" "$ARCHIVE_SIZE_KB" 0 "$ARCHIVE_TAR_RC"
                 sync_fs
@@ -2031,65 +2654,70 @@ restore_mode() {
         fi
     fi
 
-    log_info "extracting archive: $archive"
-    parent=$(dirname "$SOURCE_DIR")
-    mkdir -p "$parent" || die "cannot create parent directory: $parent"
-    tmp=$(mktemp -d "$parent/.${BACKUP_PREFIX}_restore.XXXXXX" 2>/dev/null) || die "cannot create temp dir in $parent"
-    RESTORE_TMP="$tmp"
-    if ! extract_archive "$archive" "$tmp"; then
-        log_error "extraction failed. See $LOG_FILE"
-        exit 1
-    fi
-
-    nentries=0
-    top=""
-    for entries in "$tmp"/* "$tmp"/.[!.]* "$tmp"/..?*; do
-        [ -e "$entries" ] || [ -L "$entries" ] || continue
-        nentries=$((nentries + 1))
-        [ -n "$top" ] || top="$entries"
-    done
-    if [ "$nentries" -eq 0 ]; then
-        log_error "archive is empty"
-        exit 1
-    fi
-
-    old_side=""
-    if [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
-        old_side="${SOURCE_DIR}.pre_restore.$$"
-        OLD_SIDE="$old_side"
-        RESTORE_SWAP_STARTED=1
-        if ! mv "$SOURCE_DIR" "$old_side" 2>>"$LOG_FILE"; then
-            log_error "failed to move existing data aside: $SOURCE_DIR. See $LOG_FILE"
-            OLD_SIDE=""
-            RESTORE_SWAP_STARTED=0
+    if [ "$restore_partial" -eq 1 ]; then
+        log_info "extracting archive (partial merge): $archive"
+        restore_partial_files "$archive"
+    else
+        log_info "extracting archive: $archive"
+        parent=$(dirname "$SOURCE_DIR")
+        mkdir -p "$parent" || die "cannot create parent directory: $parent"
+        tmp=$(mktemp -d "$parent/.${BACKUP_PREFIX}_restore.XXXXXX" 2>/dev/null) || die "cannot create temp dir in $parent"
+        RESTORE_TMP="$tmp"
+        if ! extract_archive "$archive" "$tmp"; then
+            log_error "extraction failed. See $LOG_FILE"
             exit 1
         fi
-    fi
 
-    if [ "$nentries" -eq 1 ] && [ -d "$top" ]; then
-        if ! mv "$top" "$SOURCE_DIR" 2>>"$LOG_FILE"; then
-            rollback_restore "failed to move restored data to $SOURCE_DIR" "$old_side" "" "$tmp"
-        fi
-    else
-        mkdir -p "$SOURCE_DIR" 2>/dev/null \
-            || rollback_restore "cannot create $SOURCE_DIR" "$old_side" "" "$tmp"
+        nentries=0
+        top=""
         for entries in "$tmp"/* "$tmp"/.[!.]* "$tmp"/..?*; do
             [ -e "$entries" ] || [ -L "$entries" ] || continue
-            if ! mv "$entries" "$SOURCE_DIR"/ 2>>"$LOG_FILE"; then
-                rollback_restore "failed to move restored entry: $(basename "$entries")" "$old_side" "" "$tmp"
-            fi
+            nentries=$((nentries + 1))
+            [ -n "$top" ] || top="$entries"
         done
-    fi
-    RESTORE_SWAP_DONE=1
+        if [ "$nentries" -eq 0 ]; then
+            log_error "archive is empty"
+            exit 1
+        fi
 
-    rm -rf "$tmp" 2>/dev/null
-    RESTORE_TMP=""
-    # Make sure the restored data is on disk before deleting the old copy.
-    sync_fs
-    if [ -n "$old_side" ] && [ -e "$old_side" ]; then
-        rm -rf "$old_side" 2>/dev/null || log_warn "could not remove old data: $old_side"
+        old_side=""
+        if [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
+            old_side="${SOURCE_DIR}.pre_restore.$$"
+            OLD_SIDE="$old_side"
+            RESTORE_SWAP_STARTED=1
+            if ! mv "$SOURCE_DIR" "$old_side" 2>>"$LOG_FILE"; then
+                log_error "failed to move existing data aside: $SOURCE_DIR. See $LOG_FILE"
+                OLD_SIDE=""
+                RESTORE_SWAP_STARTED=0
+                exit 1
+            fi
+        fi
+
+        if [ "$nentries" -eq 1 ] && [ -d "$top" ]; then
+            if ! mv "$top" "$SOURCE_DIR" 2>>"$LOG_FILE"; then
+                rollback_restore "failed to move restored data to $SOURCE_DIR" "$old_side" "" "$tmp"
+            fi
+        else
+            mkdir -p "$SOURCE_DIR" 2>/dev/null \
+                || rollback_restore "cannot create $SOURCE_DIR" "$old_side" "" "$tmp"
+            for entries in "$tmp"/* "$tmp"/.[!.]* "$tmp"/..?*; do
+                [ -e "$entries" ] || [ -L "$entries" ] || continue
+                if ! mv "$entries" "$SOURCE_DIR"/ 2>>"$LOG_FILE"; then
+                    rollback_restore "failed to move restored entry: $(basename "$entries")" "$old_side" "" "$tmp"
+                fi
+            done
+        fi
+        RESTORE_SWAP_DONE=1
+
+        rm -rf "$tmp" 2>/dev/null
+        RESTORE_TMP=""
+        # Make sure the restored data is on disk before deleting the old copy.
+        sync_fs
+        if [ -n "$old_side" ] && [ -e "$old_side" ]; then
+            rm -rf "$old_side" 2>/dev/null || log_warn "could not remove old data: $old_side"
+        fi
+        OLD_SIDE=""
     fi
-    OLD_SIDE=""
 
     if [ "$manage_service" -eq 1 ]; then
         ensure_service_started
