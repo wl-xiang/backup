@@ -29,7 +29,8 @@ Linux 服务器通用备份与恢复脚本。可在 `sh`（dash / BusyBox ash）
 ```
 .
 ├── backup.sh          # 核心备份 / 恢复脚本（POSIX）
-├── .env.example       # 配置模板（复制为 .env 后修改）
+├── .env.example       # 带注释配置模板（复制为 .env 后修改）
+├── .env.simple        # 无注释配置模板（按逻辑分组，复制为 .env 后修改）
 ├── Makefile           # make check（shellcheck + 测试）
 ├── tests/run_tests.sh # 端到端测试（无需框架，sh 直接运行）
 ├── .gitignore         # 忽略 .env 与 logs/
@@ -56,10 +57,12 @@ Linux 服务器通用备份与恢复脚本。可在 `sh`（dash / BusyBox ash）
 
 ## 快速开始
 
-1. 复制配置模板并填写必填项：
+1. 复制配置模板并填写必填项（`.env.example` 带完整注释；`.env.simple` 为无注释版，按逻辑分组并以空行分隔，变量集合与 `.env.example` 一致）：
 
    ```sh
    cp .env.example .env
+   # 或使用无注释版：
+   # cp .env.simple .env
    chmod 600 .env
    vi .env
    ```
