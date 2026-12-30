@@ -12,7 +12,7 @@
     document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : 'dark');
   })();
 </script>
-<title>backup · Linux 服务器通用备份与恢复脚本</title>
+<title>backup（Shell 版）· Linux 服务器通用备份与恢复脚本</title>
 <style>
   :root {
     /* 默认主题：深色 */
@@ -484,10 +484,10 @@
       <span class="tt-text">浅色模式</span>
     </button>
     <p class="eyebrow">Linux Server Tooling</p>
-    <h1><span class="go">backup</span> — 通用备份与恢复脚本</h1>
+    <h1><span class="go">backup</span> — 通用备份与恢复脚本（Shell 版）</h1>
     <p class="lede">
       POSIX 兼容的 Linux 服务器通用备份与恢复脚本，可同时运行于 <code>sh</code> 与 <code>bash</code>，适配新旧各版本发行版。
-      通过 <code>.env</code> 文件或环境变量配置，无需改动脚本即可适配不同业务。
+      通过 <code>.env</code> 文件或环境变量配置，无需改动脚本即可适配不同业务。原 Shell 实现位于仓库 <code>shell/</code> 目录，Golang 重构版位于 <code>golang/</code>（详见根目录 <code>README.md</code>）。
     </p>
     <div class="badges">
       <span class="badge accent">POSIX</span>
@@ -549,18 +549,17 @@
 
     <section id="structure">
       <h2><span class="num">02</span>项目结构</h2>
-      <pre><code>.
-├── backup.sh          <span class="c"># 核心备份 / 恢复脚本（POSIX）</span>
-├── .env.example       <span class="c"># 带注释配置模板（复制为 .env 后修改）</span>
-├── .env.simple        <span class="c"># 无注释配置模板（按逻辑分组，复制为 .env 后修改）</span>
-├── Makefile           <span class="c"># make check（shellcheck + 测试）</span>
-├── tests/run_tests.sh <span class="c"># 端到端测试（无需框架，sh 直接运行）</span>
-├── .gitignore         <span class="c"># 忽略 .env 与 logs/</span>
-├── docs/review/       <span class="c"># 代码审查报告与修复记录</span>
-├── docs/render_readme_html.py
-├── README.md          <span class="c"># 项目说明</span>
-└── README.html        <span class="c"># README 的 HTML 版本</span></code></pre>
-      <p>运行后会在配置目录下生成备份包与日志（<code>&lt;ext&gt;</code> 为 <code>.tar.gz</code> / <code>.tar.zst</code> / <code>.tar</code> 或 <code>ARCHIVE_FORMAT=zip</code> 时的 <code>.zip</code>，启用加密时追加 <code>.gpg</code>）：</p>
+      <pre><code>shell/
+├── backup.sh                <span class="c"># 原 Shell 备份 / 恢复脚本（POSIX）</span>
+├── .env.example             <span class="c"># 带注释配置模板（复制为 .env 后修改）</span>
+├── .env.simple              <span class="c"># 无注释配置模板（按逻辑分组，复制为 .env 后修改）</span>
+├── tests/run_tests.sh       <span class="c"># Shell 端到端测试（无需框架，sh 直接运行）</span>
+├── docs/review/             <span class="c"># 代码审查报告与修复记录</span>
+├── docs/render_readme_html.py <span class="c"># 由 README_SHELL.md 生成本 HTML</span>
+├── README_SHELL.md          <span class="c"># 本文档（Shell 版说明）</span>
+└── README_SHELL.html        <span class="c"># 本文档的 HTML 版本</span></code></pre>
+      <p>仓库根目录另有 <code>golang/</code>（Golang 重构版本）、<code>Makefile</code>（统一入口：<code>make build</code> / <code>make check</code> / <code>make test</code>）、<code>.github/workflows/build.yml</code>（手动触发的构建与打包工作流）以及根 <code>README.md</code>（项目总览）。</p>
+      <p>运行后会在配置目录下生成备份包与日志 运行后会在配置目录下生成备份包与日志（<code>&lt;ext&gt;</code> 为 <code>.tar.gz</code> / <code>.tar.zst</code> / <code>.tar</code> 或 <code>ARCHIVE_FORMAT=zip</code> 时的 <code>.zip</code>，启用加密时追加 <code>.gpg</code>）：</p>
       <pre><code>{BACKUP_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}&lt;ext&gt;           <span class="c"># 备份压缩包</span>
 {BACKUP_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}&lt;ext&gt;.sha256    <span class="c"># 校验和</span>
 {BACKUP_DIR}/{PREFIX}_backup_{YYYYMMDD_HHMMSS}&lt;ext&gt;.manifest  <span class="c"># 元数据</span>
@@ -576,13 +575,13 @@
     <section id="quickstart">
       <h2><span class="num">03</span>快速开始</h2>
       <ol>
-        <li>复制配置模板并填写必填项（<code>.env.example</code> 带完整注释；<code>.env.simple</code> 为无注释版，按逻辑分组并以空行分隔，变量集合与 <code>.env.example</code> 一致）：</li>
+        <li>复制配置模板并填写必填项（<code>.env.example</code> 带完整注释；<code>.env.simple</code> 为无注释版，按逻辑分组并以空行分隔，变量集合与 <code>.env.example</code> 一致）。<code>.env</code> 必须与 <code>backup.sh</code> 位于同一目录（即 <code>shell/.env</code>）：</li>
       </ol>
-      <pre><code>cp .env.example .env
+      <pre><code>cp shell/.env.example shell/.env
 <span class="c"># 或使用无注释版：</span>
-<span class="c"># cp .env.simple .env</span>
-chmod 600 .env
-vi .env</code></pre>
+<span class="c"># cp shell/.env.simple shell/.env</span>
+chmod 600 shell/.env
+vi shell/.env</code></pre>
       <ol>
         <li>编辑 <code>.env</code>，至少填写源目录和备份目录；需要停/启服务时再填写服务命令：</li>
       </ol>
@@ -593,29 +592,29 @@ BACKUP_DIR="/var/backups/myapp"</code></pre>
       <ol>
         <li>赋予执行权限并运行备份：</li>
       </ol>
-      <pre><code>chmod +x backup.sh
-./backup.sh</code></pre>
+      <pre><code>chmod +x shell/backup.sh
+./shell/backup.sh</code></pre>
       <ol>
         <li>（可选）加入定时任务，每天凌晨 2:30 执行：</li>
       </ol>
       <pre><code>crontab -e
 <span class="c"># 添加：</span>
-30 2 * * * /path/to/backup.sh --quiet</code></pre>
+30 2 * * * /path/to/shell/backup.sh --quiet</code></pre>
     </section>
 
     <section id="usage">
       <h2><span class="num">04</span>使用方式</h2>
-      <pre><code>./backup.sh                                  <span class="c"># 执行备份</span>
-./backup.sh --dry-run                        <span class="c"># 只校验并打印备份计划</span>
-./backup.sh --restore-latest                 <span class="c"># 恢复最新可用备份</span>
-./backup.sh --restore-latest --target-dir /new/path --yes
+      <pre><code>./shell/backup.sh                                  <span class="c"># 执行备份</span>
+./shell/backup.sh --dry-run                        <span class="c"># 只校验并打印备份计划</span>
+./shell/backup.sh --restore-latest                 <span class="c"># 恢复最新可用备份</span>
+./shell/backup.sh --restore-latest --target-dir /new/path --yes
                                           <span class="c"># 恢复到指定目录（演练默认不停服）</span>
-./backup.sh --restore-file FILE --yes        <span class="c"># 恢复指定归档（非交互）</span>
-./backup.sh --verify                         <span class="c"># 全量读取并校验最新归档</span>
-./backup.sh --verify-all                     <span class="c"># 校验所有归档</span>
-./backup.sh --list                           <span class="c"># 查看最新归档的 manifest 与内容</span>
-./backup.sh --list-file FILE                 <span class="c"># 查看指定归档</span>
-./backup.sh --status                         <span class="c"># 查看最近一次备份状态</span></code></pre>
+./shell/backup.sh --restore-file FILE --yes        <span class="c"># 恢复指定归档（非交互）</span>
+./shell/backup.sh --verify                         <span class="c"># 全量读取并校验最新归档</span>
+./shell/backup.sh --verify-all                     <span class="c"># 校验所有归档</span>
+./shell/backup.sh --list                           <span class="c"># 查看最新归档的 manifest 与内容</span>
+./shell/backup.sh --list-file FILE                 <span class="c"># 查看指定归档</span>
+./shell/backup.sh --status                         <span class="c"># 查看最近一次备份状态</span></code></pre>
     <div class="table-wrap">
         <table>
           <thead><tr><th>选项</th><th>说明</th></tr></thead>
@@ -706,7 +705,7 @@ BACKUP_DIR="/var/backups/myapp"</code></pre>
           </tbody>
         </table>
     </div>
-      <p>压缩速度：GNU tar 会读取 <code>GZIP</code> 环境变量，例如 <code>GZIP=-1 ./backup.sh</code> 以压缩率换取速度；也可直接设置 <code>COMPRESSOR=pigz</code> 或 <code>COMPRESSOR=zstd</code>。需要 zip 格式时设置 <code>ARCHIVE_FORMAT=zip</code>（或简写 <code>COMPRESSOR=zip</code>），归档后缀为 <code>.zip</code>，同样支持 GPG 加密（<code>.zip.gpg</code>）。</p>
+      <p>压缩速度：GNU tar 会读取 <code>GZIP</code> 环境变量，例如 <code>GZIP=-1 ./shell/backup.sh</code> 以压缩率换取速度；也可直接设置 <code>COMPRESSOR=pigz</code> 或 <code>COMPRESSOR=zstd</code>。需要 zip 格式时设置 <code>ARCHIVE_FORMAT=zip</code>（或简写 <code>COMPRESSOR=zip</code>），归档后缀为 <code>.zip</code>，同样支持 GPG 加密（<code>.zip.gpg</code>）。</p>
       <h3>钩子说明</h3>
       <ul>
         <li><strong>执行顺序</strong>
@@ -801,13 +800,13 @@ BACKUP_DIR="/var/backups/myapp"</code></pre>
       </ol>
       <p>恢复默认读取配置中的 <code>SOURCE_DIR</code> 和 <code>BACKUP_DIR</code>。如需恢复到其他位置或指定归档：</p>
       <pre><code><span class="c"># 通过 CLI 参数（最高优先级；相对路径相对当前工作目录）</span>
-./backup.sh --restore-latest --target-dir /opt/myapp/data_restored --yes
+./shell/backup.sh --restore-latest --target-dir /opt/myapp/data_restored --yes
 
 <span class="c"># 通过系统环境变量</span>
-SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
+SOURCE_DIR=/opt/myapp/data_restored ./shell/backup.sh --restore-latest
 
 <span class="c"># 恢复指定归档，非交互</span>
-./backup.sh --restore-file /var/backups/app/app_backup_20260101_020000.tar.gz --yes</code></pre>
+./shell/backup.sh --restore-file /var/backups/app/app_backup_20260101_020000.tar.gz --yes</code></pre>
       <h3>恢复目标保护</h3>
       <p>脚本拒绝以下恢复目标，并且<strong>在任何文件系统操作之前</strong>拒绝：</p>
       <ul>
@@ -895,7 +894,7 @@ SOURCE_DIR=/opt/myapp/data_restored ./backup.sh --restore-latest
     <section id="examples">
       <h2><span class="num">11</span>使用示例</h2>
       <h3><strong>运行时覆写参数</strong>（不改 <code>.env</code>）</h3>
-      <pre><code>MAX_BACKUPS=10 BACKUP_PREFIX=db ./backup.sh</code></pre>
+      <pre><code>MAX_BACKUPS=10 BACKUP_PREFIX=db ./shell/backup.sh</code></pre>
       <h3><strong>配置钩子</strong>（<code>.env</code> 中，多步前置导出 + 编号扩展）</h3>
       <pre><code>PRE_BACKUP_COMMAND="mysqldump --single-transaction mydb &gt; /var/tmp/mydb.sql"
 PRE_BACKUP_COMMAND_1="tar -zcf /var/tmp/mydb.sql.tar.gz -C /var/tmp mydb.sql"
@@ -907,40 +906,42 @@ POST_BACKUP_COMMAND_1="find /var/tmp -name '*.tmp' -mtime +7 -delete"</code></pr
 POST_RESTORE_COMMAND="curl -fsS http://127.0.0.1:8080/health || exit 1"
 ON_FAILURE_COMMAND="echo \"backup/restore failed: mode=\$FAILURE_MODE code=\$FAILURE_EXIT_CODE reason=\$FAILURE_REASON\" | logger -t backup"</code></pre>
       <h3><strong>缩短停服窗口</strong>（大目录）</h3>
-      <pre><code>STAGING_ENABLED=1 ./backup.sh</code></pre>
+      <pre><code>STAGING_ENABLED=1 ./shell/backup.sh</code></pre>
       <h3><strong>使用 zstd / zip / 加密 / 异地副本</strong></h3>
-      <pre><code>COMPRESSOR=zstd ./backup.sh
-ARCHIVE_FORMAT=zip ./backup.sh
-GPG_RECIPIENT="backup@example.com" ./backup.sh
-GPG_PASSPHRASE_FILE=/root/.backup-pass ./backup.sh
-SYNC_TARGETS="/mnt/offsite/backup backup@nas:/volume1/backup" ./backup.sh</code></pre>
+      <pre><code>COMPRESSOR=zstd ./shell/backup.sh
+ARCHIVE_FORMAT=zip ./shell/backup.sh
+GPG_RECIPIENT="backup@example.com" ./shell/backup.sh
+GPG_PASSPHRASE_FILE=/root/.backup-pass ./shell/backup.sh
+SYNC_TARGETS="/mnt/offsite/backup backup@nas:/volume1/backup" ./shell/backup.sh</code></pre>
       <h3><strong>备份单个文件或通配符匹配的多个文件</strong></h3>
-      <pre><code>SOURCE_DIR=/opt/myapp/data/config.yaml ./backup.sh
-SOURCE_DIR='/opt/myapp/data/app_*.csv' ./backup.sh
-ARCHIVE_FORMAT=zip SOURCE_DIR='/opt/myapp/data/app_*.csv' ./backup.sh</code></pre>
+      <pre><code>SOURCE_DIR=/opt/myapp/data/config.yaml ./shell/backup.sh
+SOURCE_DIR='/opt/myapp/data/app_*.csv' ./shell/backup.sh
+ARCHIVE_FORMAT=zip SOURCE_DIR='/opt/myapp/data/app_*.csv' ./shell/backup.sh</code></pre>
       <h3>单文件/通配符归档内是扁平文件名；<code>--restore-latest --yes</code> 会把这些文件合并回其父目录（或用 <code>--target-dir</code> 指定目录），不会删除父目录中未匹配的文件。</h3>
       <h3><strong>排除缓存与临时文件</strong></h3>
-      <pre><code>EXCLUDE_FILE=/etc/backup-excludes.txt ./backup.sh
+      <pre><code>EXCLUDE_FILE=/etc/backup-excludes.txt ./shell/backup.sh
 <span class="c"># /etc/backup-excludes.txt:</span>
 <span class="c"># cache/</span>
 <span class="c"># *.tmp</span>
 <span class="c"># node_modules/</span></code></pre>
       <h3><strong>定期恢复演练</strong>（恢复到临时目录，不停生产服务、不跑恢复钩子）</h3>
-      <pre><code>./backup.sh --restore-latest --target-dir /var/tmp/restore_drill --yes \
+      <pre><code>./shell/backup.sh --restore-latest --target-dir /var/tmp/restore_drill --yes \
   &amp;&amp; diff -r /opt/myapp/data /var/tmp/restore_drill</code></pre>
       <h3><strong>校验所有归档可完整读取</strong></h3>
-      <pre><code>./backup.sh --verify-all</code></pre>
+      <pre><code>./shell/backup.sh --verify-all</code></pre>
       <h3><strong>查看归档内容与最近状态</strong></h3>
-      <pre><code>./backup.sh --list
-./backup.sh --status</code></pre>
+      <pre><code>./shell/backup.sh --list
+./shell/backup.sh --status</code></pre>
       <h3><strong>监控最近备份是否新鲜</strong>（cron 中可接告警）</h3>
-      <pre><code>MAX_BACKUP_AGE_HOURS=26 ./backup.sh --status</code></pre>
+      <pre><code>MAX_BACKUP_AGE_HOURS=26 ./shell/backup.sh --status</code></pre>
     </section>
 
     <section id="dev">
       <h2><span class="num">12</span>开发与测试</h2>
-      <pre><code>make check   <span class="c"># shellcheck + 端到端测试</span>
-make test    <span class="c"># 仅端到端测试（sh tests/run_tests.sh，无需安装任何框架）</span></code></pre>
+      <pre><code>make shell-check   <span class="c"># shellcheck + Shell 端到端测试（等价于 make shell-lint shell-test）</span>
+make shell-test    <span class="c"># 仅 Shell 端到端测试（shell/tests/run_tests.sh，无需安装任何框架）</span>
+make check         <span class="c"># 全量检查：Shell + Golang 的静态检查与测试</span></code></pre>
+      <p>也可以直接进入 <code>shell/</code> 目录执行 <code>sh tests/run_tests.sh</code>（或 <code>./backup.sh --help</code> 查看脚本内帮助）。<code>make readme-html</code> 会用 <code>shell/docs/render_readme_html.py</code> 由 <code>README_SHELL.md</code> 重新生成 <code>README_SHELL.html</code>。</p>
       <p>测试在临时目录中运行脚本的私有副本（不会读取仓库里的 <code>.env</code>），覆盖：备份与校验和、manifest/状态/列表、恢复（覆盖 / 先快照 / 取消 / 指定归档 / 多条目归档 / 单文件归档 / 相对路径）、单文件备份与原地合并恢复、<code>*</code> 通配符备份/部分恢复/无匹配报错（含空格文件名）、<code>ARCHIVE_FORMAT=zip</code>（备份/排除/校验/列表/恢复/symlink 校验）与 <code>COMPRESSOR=zip</code> 简写、zip 通配符部分恢复、校验和不匹配回退与显式拒绝、根目录/一级目录/系统目录保护、符号链接源解析、<code>..</code> 路径折叠、无匹配通配符路径不展开、<code>BACKUP_DIR</code> 嵌套检查与排除（含空格路径）、保留策略（份数/天数/不可读归档不计数/未来时间戳）、<code>flock</code> 与 <code>mkdir</code> 两种锁、<code>.env</code> 优先级与失败即终止、钩子链顺序/严格失败语义/输出回显/失败钩子、恢复钩子与演练跳过服务、信号中断清理与快照原子性、<code>STAGING_ENABLED</code>、<code>COMPRESSOR=zstd</code>、GPG 加密、<code>SYNC_TARGETS</code>、排除规则、dry-run、归档成员校验、参数校验与退出码。</p>
     </section>
 
@@ -1064,7 +1065,7 @@ make test    <span class="c"># 仅端到端测试（sh tests/run_tests.sh，无�
         </details>
         <details>
           <summary>cron 日志位置不对</summary>
-          <div class="a">确认 <code>.env</code> 中路径；相对路径已锚定脚本目录，不应再依赖 cron 的 HOME。</div>
+          <div class="a">确认 <code>.env</code> 中路径；相对路径已锚定 <code>shell/backup.sh</code> 所在目录（即 <code>shell/</code>），不应再依赖 cron 的 HOME。</div>
         </details>
       </ul>
     </section>

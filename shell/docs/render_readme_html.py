@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Render README.md into README.html.
+"""Render README_SHELL.md into README_SHELL.html.
 
-README.html is a hand-designed page (cover, table of contents, themed
+README_SHELL.html is a hand-designed page (cover, table of contents, themed
 sections). This script keeps its shell (styles, header, footer, scripts) and
 regenerates only the content: the table of contents and the <main> sections,
-from README.md. Run it after editing README.md:
+from README_SHELL.md. Run it after editing README_SHELL.md (from repo root):
 
-    python3 docs/render_readme_html.py
+    python3 shell/docs/render_readme_html.py
 """
 import html
 import re
@@ -14,10 +14,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "README.md"
-DST = ROOT / "README.html"
+SRC = ROOT / "README_SHELL.md"
+DST = ROOT / "README_SHELL.html"
 
-# Section title (## in README.md) -> anchor id used by the page CSS/JS.
+# Section title (## in README_SHELL.md) -> anchor id used by the page CSS/JS.
 SECTION_IDS = {
     "特性": "features",
     "项目结构": "structure",
@@ -302,7 +302,7 @@ def main() -> int:
     text = SRC.read_text(encoding="utf-8")
     page = DST.read_text(encoding="utf-8")
 
-    # Split README.md into ## sections (skip the intro before the first ##).
+    # Split README_SHELL.md into ## sections (skip the intro before the first ##).
     sections = []
     matches = list(re.finditer(r"^## (.+?)\s*$", text, flags=re.M))
     for idx, m in enumerate(matches):
@@ -321,12 +321,12 @@ def main() -> int:
 
     new_page, count = re.subn(r"  <main>.*?  </main>", lambda m: main_html, page, count=1, flags=re.S)
     if count != 1:
-        print("error: <main> block not found in README.html", file=sys.stderr)
+        print("error: <main> block not found in README_SHELL.html", file=sys.stderr)
         return 1
     new_page, count = re.subn(r'  <aside class="toc" aria-label="目录">.*?</aside>', lambda m: toc_html,
                               new_page, count=1, flags=re.S)
     if count != 1:
-        print("error: toc block not found in README.html", file=sys.stderr)
+        print("error: toc block not found in README_SHELL.html", file=sys.stderr)
         return 1
     DST.write_text(new_page, encoding="utf-8")
     print(f"rendered {len(sections)} sections into {DST.name}")

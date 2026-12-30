@@ -1,0 +1,196 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "构建目标"
+        required: true
+        default: bin_linux-arm64
+        type: choice
+        options:
+          - shell
+          - bin_linux-amd64
+          - bin_linux-arm64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ inputs.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare metadata
+        id: meta
+        env:
+          TARGET_INPUT: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-logs dist
+          version="$(git describe --tags --always --dirty 2>/dev/null || git rev-parse --short HEAD)"
+          commit="$(git rev-parse --short HEAD)"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          case "$TARGET_INPUT" in
+            shell)
+              artifact="backup-shell"
+              target_label="Shell 原版（运行检查与测试，并打包 shell/ 目录）"
+              ;;
+            bin_linux-amd64)
+              artifact="backup-linux-amd64"
+              target_label="Linux amd64 可执行程序（静态编译，CGO_ENABLED=0）"
+              ;;
+            bin_linux-arm64)
+              artifact="backup-linux-arm64"
+              target_label="Linux arm64 可执行程序（静态编译，CGO_ENABLED=0）"
+              ;;
+            *)
+              echo "::error::Unsupported target: $TARGET_INPUT"
+              exit 2
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "build_date=$build_date"
+            echo "started_epoch=$(date +%s)"
+            echo "artifact_name=$artifact"
+            echo "target_label=$target_label"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        if: inputs.target != 'shell'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: golang/go.mod
+          cache: false
+
+      - name: Shell lint (shellcheck)
+        if: inputs.target == 'shell'
+        run: |
+          bash .github/scripts/run_step.sh shell-lint "Shell 静态检查（shellcheck）" .ci-logs/shell-lint.log -- \
+            bash -c 'set -e; if ! command -v shellcheck >/dev/null 2>&1; then sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; fi; shellcheck -s sh -e SC2012,SC2094 shell/backup.sh shell/tests/run_tests.sh'
+
+      - name: Shell end-to-end tests
+        if: inputs.target == 'shell'
+        run: |
+          bash .github/scripts/run_step.sh shell-test "Shell 端到端测试" .ci-logs/shell-test.log -- ./shell/tests/run_tests.sh
+
+      - name: Package shell/
+        if: inputs.target == 'shell'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bash .github/scripts/run_step.sh package-shell "打包 shell/ 目录" .ci-logs/package-shell.log -- bash -c '
+            set -euo pipefail
+            archive="dist/backup-shell-${VERSION}.tar.gz"
+            tar --sort=name --owner=0 --group=0 --numeric-owner \
+              --exclude="./.env" --exclude="./logs" \
+              --exclude="*/__pycache__" --exclude="*/__pycache__/*" \
+              --exclude="*.pyc" --exclude="*.lock" --exclude="*.part.*" \
+              -czf "$archive" -C shell .
+            tar -tzf "$archive" > .ci-logs/shell-archive.list
+            (cd dist && sha256sum "backup-shell-${VERSION}.tar.gz" > "backup-shell-${VERSION}.tar.gz.sha256")
+            echo "归档：$archive"
+            echo "包含条目数：$(wc -l < .ci-logs/shell-archive.list)"
+            ls -lh dist
+          '
+
+      - name: Record Go version
+        if: inputs.target != 'shell'
+        run: |
+          bash .github/scripts/run_step.sh go-env "确认 Go 工具链" .ci-logs/go-env.log -- go version
+
+      - name: Go vet
+        if: inputs.target != 'shell'
+        run: |
+          bash .github/scripts/run_step.sh go-vet "Go 静态检查（go vet）" .ci-logs/go-vet.log -- bash -c 'cd golang && go vet ./...'
+
+      - name: Go end-to-end tests
+        if: inputs.target != 'shell'
+        run: |
+          bash .github/scripts/run_step.sh go-test "Go 端到端测试（go test）" .ci-logs/go-test.log -- bash -c 'cd golang && go test -count=1 ./...'
+
+      - name: Build Linux binary
+        if: inputs.target != 'shell'
+        env:
+          TARGET_INPUT: ${{ inputs.target }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          bash .github/scripts/run_step.sh build-bin "交叉编译目标可执行程序" .ci-logs/build-bin.log -- bash -c '
+            set -euo pipefail
+            arch="${TARGET_INPUT#bin_linux-}"
+            if [ -z "$arch" ] || [ "$arch" = "$TARGET_INPUT" ]; then echo "invalid target: $TARGET_INPUT" >&2; exit 2; fi
+            cd golang
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
+              -o "../dist/backup-linux-${arch}" .
+            echo "已编译：dist/backup-linux-${arch}（version=${VERSION}, commit=${COMMIT}）"
+          '
+
+      - name: Smoke-check binary
+        if: inputs.target != 'shell'
+        env:
+          TARGET_INPUT: ${{ inputs.target }}
+        run: |
+          bash .github/scripts/run_step.sh smoke-bin "产物冒烟检查" .ci-logs/smoke-bin.log -- bash -c '
+            set -euo pipefail
+            arch="${TARGET_INPUT#bin_linux-}"
+            bin="dist/backup-linux-${arch}"
+            test -x "$bin"
+            file_out="$(file "$bin")"
+            echo "$file_out"
+            case "$arch" in
+              amd64) echo "$file_out" | grep -Eq "x86-64|x86_64" ;;
+              arm64) echo "$file_out" | grep -Eq "aarch64|ARM" ;;
+              *) echo "unexpected arch: $arch" >&2; exit 2 ;;
+            esac
+            echo "ELF 架构校验通过：$arch"
+            if [ "$arch" = "amd64" ]; then
+              "$bin" --version
+              "$bin" --help > /dev/null
+              echo "本机可执行性校验通过：--version / --help"
+            else
+              echo "arm64 产物无法在 x86_64 runner 直接执行，已通过 ELF 架构与文件类型检查"
+            fi
+            (cd dist && sha256sum "backup-linux-${arch}" > "backup-linux-${arch}.sha256")
+          '
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Render job summary
+        if: always()
+        env:
+          TARGET: ${{ inputs.target }}
+          TARGET_LABEL: ${{ steps.meta.outputs.target_label }}
+          ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+          STARTED_EPOCH: ${{ steps.meta.outputs.started_epoch }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: python3 .github/scripts/render_summary.py

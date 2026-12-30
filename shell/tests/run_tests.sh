@@ -122,6 +122,7 @@ run_case "$d" >/dev/null; sleep 1; run_case "$d" >/dev/null
 # a truncated archive with the newest timestamp and an older good one
 oldest=$(ls -1 "$d"/backups/app_backup_2*.tar.gz | head -n 1)
 cp "$oldest" "$d/backups/app_backup_20200101_000000.tar.gz"
+touch -t 202001010000 "$d/backups/app_backup_20200101_000000.tar.gz"
 head -c 100 "$oldest" >"$d/backups/app_backup_20990101_000000.tar.gz"
 out=$(MAX_BACKUPS=2 run_case "$d"); rc=$?
 check "retention run succeeds with an unreadable archive present" "0" "$rc"
