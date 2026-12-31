@@ -8,10 +8,23 @@ import (
 	"time"
 )
 
+// requireVars checks effective (already resolved) configuration values so
+// command-line overrides such as --target-dir satisfy SOURCE_DIR.
 func (a *App) requireVars(names ...string) {
+	values := map[string]string{
+		"SOURCE_DIR":    a.cfg.SourceDir,
+		"BACKUP_DIR":    a.cfg.BackupDir,
+		"LOG_DIR":       a.cfg.LogDir,
+		"BACKUP_PREFIX": a.cfg.Prefix,
+	}
 	var missing []string
 	for _, name := range names {
-		if a.cfg.Raw[name] == "" {
+		v, known := values[name]
+		if known {
+			if v == "" {
+				missing = append(missing, name)
+			}
+		} else if a.cfg.Raw[name] == "" {
 			missing = append(missing, name)
 		}
 	}
@@ -28,7 +41,6 @@ func (a *App) logValidationErrors(errs []string) {
 }
 
 func (a *App) backupMode() {
-	totalStart := time.Now()
 	a.runMode = "backup"
 	cfg := a.cfg
 
@@ -38,6 +50,11 @@ func (a *App) backupMode() {
 	}
 	if errs := cfg.ValidateCommon(); len(errs) > 0 {
 		a.logValidationErrors(errs)
+	}
+	if cfg.ExcludeFile != "" {
+		if fi, err := os.Stat(cfg.ExcludeFile); err != nil || fi.IsDir() {
+			a.logValidationErrors([]string{fmt.Sprintf("EXCLUDE_FILE does not exist: %s", cfg.ExcludeFile)})
+		}
 	}
 
 	spec, err := resolveSource(cfg.SourceDir)
@@ -59,6 +76,9 @@ func (a *App) backupMode() {
 		}
 		if cfg.ExcludePatterns != "" {
 			a.log.Infof("exclude pats: %s", cfg.ExcludePatterns)
+		}
+		if len(a.opts.Excludes) > 0 {
+			a.log.Infof("cli excludes: %s", strings.Join(a.opts.Excludes, ", "))
 		}
 		if cfg.Raw["SYNC_TARGETS"] != "" {
 			a.log.Infof("sync targets: %s", cfg.Raw["SYNC_TARGETS"])
@@ -84,7 +104,10 @@ func (a *App) backupMode() {
 		a.die("%s", err.Error())
 	}
 	a.setupRunTmp()
-	ex := a.buildExcluder()
+	ex, err := buildExcluder(cfg, a.opts.Excludes...)
+	if err != nil {
+		a.die("cannot read EXCLUDE_FILE: %s", cfg.ExcludeFile)
+	}
 	a.acquireLock()
 	a.cleanupStaleArtifacts()
 	startTime := time.Now()
@@ -189,8 +212,14 @@ func (a *App) backupMode() {
 		a.exit(1)
 	}
 	arcElapsed := int64(time.Since(arcStart).Seconds())
-	a.writeChecksum(file)
-	a.writeManifest(file, stats.Entries, stats.SizeKB, arcElapsed, stats.TarRC, cfg.SourceDir, spec.Kind)
+	if err := a.writeChecksum(file); err != nil {
+		a.log.Errorf("%v", err)
+		a.die("could not write checksum sidecar: %s.sha256", file)
+	}
+	if err := a.writeManifest(file, stats.Entries, stats.SizeKB, arcElapsed, stats.TarRC, cfg.SourceDir, spec.Kind); err != nil {
+		a.log.Errorf("%v", err)
+		a.die("could not write manifest sidecar: %s.manifest", file)
+	}
 	syncFS()
 	a.log.Infof("archive created and verified successfully (%d entries, %d KB)", stats.Entries, stats.SizeKB)
 
@@ -224,7 +253,6 @@ func (a *App) backupMode() {
 	a.log.Infof("backup completed successfully in %ds: %s", elapsed, file)
 	a.writeStatus("success", file, fmt.Sprintf("backup completed in %ds", elapsed))
 	a.statusWritten = true
-	_ = totalStart
 	a.exit(0)
 }
 

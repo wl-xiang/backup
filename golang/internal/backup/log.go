@@ -102,6 +102,11 @@ func (l *Logger) rawWrite(p []byte) {
 
 // tailWriter streams subprocess output to the log file and keeps the last
 // maxLines complete lines so a failure can echo them to stderr.
+// maxTailLineBytes bounds partial-line buffering and retained tail lines so a
+// subprocess emitting megabytes without newlines cannot cause unbounded memory
+// growth. Complete output is still streamed to the run log file unchanged.
+const maxTailLineBytes = 64 * 1024
+
 type tailWriter struct {
 	log      *Logger
 	maxLines int
@@ -114,25 +119,37 @@ func newTailWriter(log *Logger, maxLines int) *tailWriter {
 }
 
 func (w *tailWriter) Write(p []byte) (int, error) {
-	w.log.rawWrite(p)
+	if w.log != nil {
+		w.log.rawWrite(p)
+	}
 	w.buf = append(w.buf, p...)
-	for {
-		idx := -1
-		for i, b := range w.buf {
-			if b == '\n' {
-				idx = i
-				break
-			}
+	start := 0
+	for i := 0; i < len(w.buf); i++ {
+		if w.buf[i] != '\n' {
+			continue
 		}
-		if idx < 0 {
-			break
+		w.appendLine(trimCR(tailSuffix(string(w.buf[start:i]))))
+		start = i + 1
+	}
+	if start == len(w.buf) {
+		w.buf = nil
+	} else {
+		rest := w.buf[start:]
+		if len(rest) > maxTailLineBytes {
+			rest = rest[len(rest)-maxTailLineBytes:]
 		}
-		line := string(w.buf[:idx])
-		line = trimCR(line)
-		w.appendLine(line)
-		w.buf = w.buf[idx+1:]
+		// Copy into a fresh backing slice so retaining <= 64KB does not pin a
+		// multi-megabyte buffer array.
+		w.buf = append([]byte(nil), rest...)
 	}
 	return len(p), nil
+}
+
+func tailSuffix(s string) string {
+	if len(s) > maxTailLineBytes {
+		return s[len(s)-maxTailLineBytes:]
+	}
+	return s
 }
 
 func (w *tailWriter) appendLine(line string) {
@@ -144,7 +161,7 @@ func (w *tailWriter) appendLine(line string) {
 
 func (w *tailWriter) Lines() []string {
 	if len(w.buf) > 0 {
-		w.appendLine(trimCR(string(w.buf)))
+		w.appendLine(trimCR(tailSuffix(string(w.buf))))
 		w.buf = nil
 	}
 	out := make([]string, len(w.tail))

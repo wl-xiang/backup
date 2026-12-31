@@ -71,26 +71,44 @@ func matchSegment(pat, name string) bool {
 	return ok
 }
 
+func splitSlash(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "/")
+}
+
+// matchSegs matches pattern segments (where "**" spans zero or more path
+// components) using memoized recursion, avoiding exponential backtracking when
+// a pattern contains multiple "**" segments.
 func matchSegs(psegs, csegs []string) bool {
-	if len(psegs) == 0 {
-		return len(csegs) == 0
+	// memo cells: 0 = unvisited, 1 = false, 2 = true.
+	memo := make([][]int8, len(psegs)+1)
+	for i := range memo {
+		memo[i] = make([]int8, len(csegs)+1)
 	}
-	if psegs[0] == "**" {
-		if matchSegs(psegs[1:], csegs) {
-			return true
+	var match func(pi, ci int) bool
+	match = func(pi, ci int) bool {
+		if memo[pi][ci] != 0 {
+			return memo[pi][ci] == 2
 		}
-		if len(csegs) > 0 {
-			return matchSegs(psegs, csegs[1:])
+		var ok bool
+		switch {
+		case pi == len(psegs):
+			ok = ci == len(csegs)
+		case psegs[pi] == "**":
+			ok = match(pi+1, ci) || (ci < len(csegs) && match(pi, ci+1))
+		case ci < len(csegs) && matchSegment(psegs[pi], csegs[ci]):
+			ok = match(pi+1, ci+1)
 		}
-		return false
+		if ok {
+			memo[pi][ci] = 2
+		} else {
+			memo[pi][ci] = 1
+		}
+		return ok
 	}
-	if len(csegs) == 0 {
-		return false
-	}
-	if !matchSegment(psegs[0], csegs[0]) {
-		return false
-	}
-	return matchSegs(psegs[1:], csegs[1:])
+	return match(0, 0)
 }
 
 func (p excludePattern) matches(cand string, isRootCandidate bool) bool {
@@ -136,8 +154,9 @@ func (m *ExcludeMatcher) Match(memberPath, relPath string, isDir bool) bool {
 }
 
 // buildExcluder reads EXCLUDE_FILE lines plus whitespace-separated
-// EXCLUDE_PATTERNS, matching the shell configuration surface.
-func buildExcluder(cfg *Config) (*ExcludeMatcher, error) {
+// EXCLUDE_PATTERNS and optional extra (CLI) patterns. Patterns containing
+// spaces on the CLI are matched as single patterns rather than split.
+func buildExcluder(cfg *Config, extra ...string) (*ExcludeMatcher, error) {
 	var lines []string
 	if cfg.ExcludeFile != "" {
 		data, err := os.ReadFile(cfg.ExcludeFile)
@@ -145,13 +164,20 @@ func buildExcluder(cfg *Config) (*ExcludeMatcher, error) {
 			return nil, err
 		}
 		for _, line := range strings.Split(string(data), "\n") {
-			if line != "" {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line != "" && !strings.HasPrefix(line, "#") {
 				lines = append(lines, line)
 			}
 		}
 	}
 	if cfg.ExcludePatterns != "" {
 		lines = append(lines, strings.Fields(cfg.ExcludePatterns)...)
+	}
+	for _, pat := range extra {
+		pat = strings.TrimSpace(pat)
+		if pat != "" {
+			lines = append(lines, pat)
+		}
 	}
 	return NewExcludeMatcher(lines), nil
 }

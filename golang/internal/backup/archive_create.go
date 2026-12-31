@@ -94,16 +94,11 @@ func resolveSource(sourceDir string) (SourceSpec, error) {
 }
 
 type archiveWarnings struct {
-	benign    []string
-	nonBenign []string
+	benign []string
 }
 
 func (w *archiveWarnings) addBenign(format string, args ...any) {
 	w.benign = append(w.benign, fmt.Sprintf(format, args...))
-}
-
-func (w *archiveWarnings) addNonBenign(format string, args ...any) {
-	w.nonBenign = append(w.nonBenign, fmt.Sprintf(format, args...))
 }
 
 type archiveEntry struct {
@@ -275,9 +270,6 @@ func (s *tarSink) emit(e archiveEntry) error {
 	if e.isDir {
 		hdr.Name += "/"
 	}
-	if s.cfg.PreserveXattrs && mode&os.ModeSymlink == 0 && !mode.IsRegular() && !e.isDir && mode&os.ModeNamedPipe == 0 && mode&os.ModeDevice == 0 && mode&os.ModeCharDevice == 0 {
-		// Unsupported special type for tar metadata; skip xattrs.
-	}
 	if s.cfg.PreserveXattrs && mode&os.ModeSymlink == 0 {
 		if attrs := listXattrs(e.abs); len(attrs) > 0 {
 			if hdr.PAXRecords == nil {
@@ -343,6 +335,12 @@ func (s *tarSink) emit(e archiveEntry) error {
 }
 
 func (s *tarSink) padZeros(n int64) error {
+	return writeZeroFill(s.tw, n)
+}
+
+// writeZeroFill writes n zero bytes in bounded 32 KB chunks instead of
+// allocating an n-sized slice (which can OOM when padding huge sparse files).
+func writeZeroFill(w io.Writer, n int64) error {
 	if n <= 0 {
 		return nil
 	}
@@ -352,7 +350,7 @@ func (s *tarSink) padZeros(n int64) error {
 		if n < chunk {
 			chunk = n
 		}
-		if _, err := s.tw.Write(zeros[:chunk]); err != nil {
+		if _, err := w.Write(zeros[:chunk]); err != nil {
 			return err
 		}
 		n -= chunk
@@ -451,7 +449,7 @@ func (s *zipSink) emit(e archiveEntry) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				s.warn.addBenign("file removed before we read it: %s", e.abs)
-				_, werr := w.Write(make([]byte, e.info.Size()))
+				werr := writeZeroFill(w, e.info.Size())
 				if werr != nil {
 					return werr
 				}
@@ -467,7 +465,7 @@ func (s *zipSink) emit(e archiveEntry) error {
 		}
 		if written < e.info.Size() {
 			s.warn.addBenign("file changed as we read it: %s", e.abs)
-			if _, err := w.Write(make([]byte, e.info.Size()-written)); err != nil {
+			if err := writeZeroFill(w, e.info.Size()-written); err != nil {
 				return err
 			}
 		}
@@ -530,28 +528,37 @@ func gzipLevelFromEnv() int {
 }
 
 func newTarWritePipeline(ctx context.Context, path, compressor string, log *Logger) (*tarWritePipeline, error) {
+	if compressor == "" {
+		compressor = "gzip"
+	}
+	switch compressor {
+	case "none", "gzip", "pigz", "zstd":
+	default:
+		return nil, fmt.Errorf("unsupported COMPRESSOR: %s", compressor)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
+		return nil, err
+	}
+	// Nothing was written by the caller on setup failure, so remove the O_EXCL
+	// file we just created to avoid leaving an empty .part file behind.
+	failSetup := func(err error) (*tarWritePipeline, error) {
+		_ = f.Close()
+		_ = os.Remove(path)
 		return nil, err
 	}
 	p := &tarWritePipeline{ctx: ctx, file: f}
 	switch compressor {
 	case "none":
 		p.tw = tar.NewWriter(f)
-	case "pigz", "zstd", "":
-		if compressor == "" {
-			compressor = "gzip"
+	case "gzip":
+		gz, err := gzip.NewWriterLevel(f, gzipLevelFromEnv())
+		if err != nil {
+			return failSetup(err)
 		}
-		if compressor == "gzip" {
-			gz, err := gzip.NewWriterLevel(f, gzipLevelFromEnv())
-			if err != nil {
-				_ = f.Close()
-				return nil, err
-			}
-			p.gz = gz
-			p.tw = tar.NewWriter(gz)
-			break
-		}
+		p.gz = gz
+		p.tw = tar.NewWriter(gz)
+	case "pigz", "zstd":
 		bin := compressor
 		args := []string{"-c"}
 		if compressor == "zstd" {
@@ -562,25 +569,15 @@ func newTarWritePipeline(ctx context.Context, path, compressor string, log *Logg
 		cmd.Stderr = loggerWriter{log: log}
 		pipe, err := cmd.StdinPipe()
 		if err != nil {
-			_ = f.Close()
-			return nil, err
+			return failSetup(err)
 		}
 		if err := cmd.Start(); err != nil {
 			_ = pipe.Close()
-			_ = f.Close()
-			return nil, fmt.Errorf("%s is required for COMPRESSOR=%s: %w", bin, compressor, err)
+			return failSetup(fmt.Errorf("%s is required for COMPRESSOR=%s: %w", bin, compressor, err))
 		}
 		p.cmd = cmd
 		p.pipe = pipe
 		p.tw = tar.NewWriter(pipe)
-	default:
-		gz, err := gzip.NewWriterLevel(f, gzipLevelFromEnv())
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		p.gz = gz
-		p.tw = tar.NewWriter(gz)
 	}
 	return p, nil
 }
@@ -623,9 +620,11 @@ func (p *tarWritePipeline) Abort() {
 	if p.pipe != nil {
 		_ = p.pipe.Close()
 	}
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-		_, _ = p.cmd.Process.Wait()
+	if p.cmd != nil {
+		if p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+		_ = p.cmd.Wait()
 	}
 	if p.gz != nil {
 		_ = p.gz.Close()
@@ -740,30 +739,25 @@ func (a *App) makeArchive(out string, src SourceSpec, ex *ExcludeMatcher, relBac
 		cleanupTemps()
 		return stats, errLogged
 	}
-	listed, listErr := a.listPlainEntries(toolOut)
-	if listErr != nil || len(listed) == 0 {
+	verifiedCount, verifyErr := a.fullReadPlainArchive(toolOut)
+	if verifyErr != nil || verifiedCount == 0 || verifiedCount != entries {
 		if a.ctx.Err() != nil {
 			cleanupTemps()
 			return stats, errLogged
 		}
-		a.log.Errorf("archive failed integrity check: %s", toolOut)
+		if verifyErr != nil {
+			a.log.Errorf("archive failed integrity check: %s (%v)", toolOut, verifyErr)
+		} else {
+			a.log.Errorf("archive failed integrity check: %s (entries walked: %d, entries verified: %d)", toolOut, entries, verifiedCount)
+		}
 		cleanupTemps()
 		return stats, errLogged
 	}
 	tarRC := 0
-	if len(warn.benign) > 0 || len(warn.nonBenign) > 0 {
+	if len(warn.benign) > 0 {
 		tarRC = 1
-	}
-	if a.cfg.ArchiveFormat != "zip" {
-		if len(warn.nonBenign) > 0 {
-			if a.cfg.StrictTar {
-				a.log.Errorf("tar exited with code 1 and reported %d non-trivial message(s); discarding archive (STRICT_TAR=1). See %s", len(warn.nonBenign), a.log.path)
-				cleanupTemps()
-				return stats, errLogged
-			}
-			a.log.Warnf("tar exited with code 1 and reported %d non-trivial message(s); archive verified OK and is kept (set STRICT_TAR=1 to discard it). See %s", len(warn.nonBenign), a.log.path)
-		} else if len(warn.benign) > 0 {
-			a.log.Warnf("tar exited with code 1 (non-fatal warnings only); archive verified OK and is kept")
+		if a.cfg.ArchiveFormat != "zip" {
+			a.log.Warnf("archiver reported %d non-fatal warning(s) (e.g. files changed while reading); archive verified OK and is kept", len(warn.benign))
 		}
 	}
 	if a.cfg.Encrypted {
@@ -789,5 +783,5 @@ func (a *App) makeArchive(out string, src SourceSpec, ex *ExcludeMatcher, relBac
 	}
 	a.backupTmp = ""
 	a.plainTmp = ""
-	return ArchiveStats{Entries: len(listed), SizeKB: fileSizeKB(out), TarRC: tarRC}, nil
+	return ArchiveStats{Entries: verifiedCount, SizeKB: fileSizeKB(out), TarRC: tarRC}, nil
 }

@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -19,15 +18,19 @@ type Meta struct {
 }
 
 type Options struct {
-	Mode           string // backup, restore, verify, list, status, doctor
+	Mode           string // backup, restore, verify, list, status, doctor, diff
 	ModeSet        bool
 	RestoreFile    string
 	RestoreLatest  bool
 	VerifyAll      bool
+	VerifyFile     string
+	DiffFile       string
+	FailOnDiff     bool
 	ListFile       string
 	ListLatest     bool
 	TargetDir      string
 	TargetDirGiven bool
+	Excludes       []string
 	AssumeYes      bool
 	Quiet          bool
 	DryRun         bool
@@ -53,6 +56,7 @@ var baseConfigKeys = []string{
 	"EXCLUDE_FILE", "EXCLUDE_PATTERNS", "ONE_FILE_SYSTEM", "PRESERVE_XATTRS",
 	"SYNC_TARGETS", "SYNC_REQUIRED", "GPG_RECIPIENT", "GPG_PASSPHRASE_FILE",
 	"COMPRESSOR", "ARCHIVE_FORMAT", "MANAGE_SERVICE_FOR_TARGET", "MAX_BACKUP_AGE_HOURS",
+	"HOOK_TIMEOUT_SECONDS",
 }
 
 const keyMaxBackups = "MAX_BACKUPS"
@@ -104,6 +108,7 @@ type Config struct {
 	MaxBackupTotalMB        int
 	LockWait                int
 	MaxBackupAgeHours       int
+	HookTimeoutSeconds      int
 	StagingEnabled          bool
 	StrictTar               bool
 	AllowTopLevelRestore    bool
@@ -174,6 +179,7 @@ var defaultValues = map[string]string{
 	"EXCLUDE_PATTERNS":           "",
 	"MANAGE_SERVICE_FOR_TARGET":  "0",
 	"MAX_BACKUP_AGE_HOURS":       "0",
+	"HOOK_TIMEOUT_SECONDS":       "0",
 }
 
 var aliasPairs = [][2]string{
@@ -515,6 +521,7 @@ func (c *Config) ValidateCommon() []string {
 	c.MaxBackupTotalMB = uintField("MAX_BACKUP_TOTAL_MB", false)
 	c.LockWait = uintField("LOCK_WAIT", false)
 	c.MaxBackupAgeHours = uintField("MAX_BACKUP_AGE_HOURS", false)
+	c.HookTimeoutSeconds = uintField("HOOK_TIMEOUT_SECONDS", false)
 
 	switch c.StrictHooks {
 	case "critical", "all", "none":
@@ -564,11 +571,8 @@ func (c *Config) ValidateCommon() []string {
 	default:
 		add("LOCK_IMPL must be auto, flock or mkdir (got: %s)", c.LockImpl)
 	}
-	if c.ExcludeFile != "" {
-		if fi, err := os.Stat(c.ExcludeFile); err != nil || fi.IsDir() {
-			add("EXCLUDE_FILE does not exist: %s", c.ExcludeFile)
-		}
-	}
+	// EXCLUDE_FILE existence is validated in backup mode: restore and
+	// pre-restore safety snapshots never apply backup exclude rules.
 	if c.Encrypted {
 		if _, err := exec.LookPath("gpg"); err != nil {
 			add("GPG encryption requires gpg in PATH")
@@ -593,7 +597,7 @@ func (c *Config) ValidateCommon() []string {
 	}
 	if len(c.SyncTargets) > 0 {
 		for _, t := range c.SyncTargets {
-			if strings.Contains(t, ":") {
+			if isRemoteSyncTarget(t) {
 				if _, err := exec.LookPath("rsync"); err != nil {
 					add("SYNC_TARGETS requires rsync in PATH")
 				}
@@ -637,11 +641,14 @@ func hasHook(c *Config, base string) bool {
 	return len(c.HookCommands(base)) > 0
 }
 
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+// isRemoteSyncTarget reports whether a SYNC_TARGETS entry is an rsync remote
+// target such as host:path, user@host:path or host::module. A colon after the
+// first '/' belongs to a local directory name, matching rsync's own rule.
+func isRemoteSyncTarget(t string) bool {
+	colon := strings.IndexByte(t, ':')
+	if colon <= 0 {
+		return false
 	}
-	sort.Strings(keys)
-	return keys
+	slash := strings.IndexByte(t, '/')
+	return slash < 0 || colon < slash
 }

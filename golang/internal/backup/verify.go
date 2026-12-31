@@ -12,104 +12,171 @@ import (
 	"time"
 )
 
-func (a *App) checkManifestEntries(file string) bool {
-	if !pathExists(file + ".manifest") {
+func (a *App) checkManifestEntries(file string, count int) bool {
+	mf := file + ".manifest"
+	if !pathExists(mf) {
 		return true
 	}
-	expected := manifestValue(file+".manifest", "ENTRIES")
-	if !isUint(expected) {
-		return true
-	}
-	var count int
-	err := a.withPlainArchive(file, func(plain string) error {
-		entries, err := a.listPlainEntries(plain)
-		if err != nil {
-			return err
-		}
-		count = len(entries)
-		return nil
-	})
-	if err != nil {
-		a.log.Errorf("manifest check failed: cannot list archive: %s", file)
+	m, ok := readKVFile(mf)
+	if !ok {
+		a.log.Errorf("cannot read manifest sidecar: %s", mf)
 		return false
 	}
-	if strconv.Itoa(count) != expected {
+	expected := m["ENTRIES"]
+	want, ok := parseUint(expected)
+	if !ok {
+		a.log.Errorf("manifest has invalid ENTRIES for %s: %q", file, expected)
+		return false
+	}
+	if want != count {
 		a.log.Errorf("manifest entry count mismatch for %s (manifest: %s, archive: %d)", file, expected, count)
 		return false
 	}
 	return true
 }
 
+// verifyOne performs full verification of one archive: checksum sidecar
+// (required under STRICT_TAR=1, verified when present), a full stream read
+// (verifying gzip CRC / zstd status or zip CRC32 per member) and manifest
+// ENTRIES consistency against the count observed during that single full read.
+func (a *App) verifyOne(f string) (bool, string) {
+	if pathExists(f + ".sha256") {
+		if !a.checkChecksum(f, true) {
+			return false, "checksum mismatch"
+		}
+	} else if a.cfg.StrictTar {
+		a.log.Errorf("missing checksum sidecar: %s (STRICT_TAR=1)", f+".sha256")
+		return false, "missing checksum sidecar"
+	}
+	count, ok := a.verifyFullReadAndCount(f)
+	if !ok {
+		return false, "data error during full read"
+	}
+	if !a.checkManifestEntries(f, count) {
+		return false, "manifest mismatch"
+	}
+	return true, ""
+}
+
+type verifyItemJSON struct {
+	Archive string `json:"archive"`
+	OK      bool   `json:"ok"`
+	Error   string `json:"error"`
+}
+
+type verifyReportJSON struct {
+	OK      bool             `json:"ok"`
+	Checked int              `json:"checked"`
+	Failed  int              `json:"failed"`
+	Results []verifyItemJSON `json:"results"`
+}
+
+// verifyMode and listMode are strictly read-only: they never take the backup
+// lock (a long backup must not block verification/listing of existing
+// archives, and readers must not delay backups) and never create LOG_DIR or
+// lock files. Decrypted plaintext, when needed for .gpg archives, lives only
+// in runTmpDir and is removed by cleanup.
 func (a *App) verifyMode() {
 	cfg := a.cfg
-	a.requireVars("BACKUP_DIR", "BACKUP_PREFIX")
 	if errs := cfg.ValidateCommon(); len(errs) > 0 {
 		a.logValidationErrors(errs)
 	}
-	if !isDir(cfg.BackupDir) {
-		a.die("backup directory does not exist: %s", cfg.BackupDir)
-	}
-	if err := ensureDir(cfg.LogDir, "log directory"); err != nil {
-		a.die("%s", err.Error())
-	}
-	a.setupRunTmp()
-	a.acquireLock()
 
-	files := a.listArchiveFiles()
-	if len(files) == 0 {
-		a.die("no backup archive found in %s (prefix: %s)", cfg.BackupDir, cfg.Prefix)
+	var files []string
+	if a.opts.VerifyFile != "" {
+		lf := a.opts.VerifyFile
+		if !filepath.IsAbs(lf) {
+			lf = filepath.Join(mustGetwd(), lf)
+		}
+		lf = filepath.Clean(lf)
+		if !isRegularFile(lf) {
+			a.die("archive not found: %s", lf)
+		}
+		if err := a.requireDecryptionFor(lf); err != nil {
+			a.die("%s", err.Error())
+		}
+		files = []string{lf}
+	} else {
+		a.requireVars("BACKUP_DIR", "BACKUP_PREFIX")
+		if !isDir(cfg.BackupDir) {
+			a.die("backup directory does not exist: %s", cfg.BackupDir)
+		}
+		all := a.listArchiveFiles()
+		if len(all) == 0 {
+			a.die("no backup archive found in %s (prefix: %s)", cfg.BackupDir, cfg.Prefix)
+		}
+		if a.opts.VerifyAll {
+			files = all
+		} else {
+			files = all[:1]
+		}
 	}
-	failed := false
+
+	report := verifyReportJSON{OK: true, Results: make([]verifyItemJSON, 0, len(files))}
 	for _, f := range files {
 		if a.ctx.Err() != nil {
 			a.exit(1)
 		}
-		ok := true
-		why := ""
-		if pathExists(f + ".sha256") {
-			if !a.checkChecksum(f, true) {
-				ok = false
-				why = "checksum mismatch"
+		if !isRegularFile(f) {
+			// Without the backup lock a concurrent retention pass may remove
+			// an archive mid-run; that is not corruption.
+			a.log.Warnf("skipping archive removed during verification: %s", f)
+			continue
+		}
+		ok, why := a.verifyOne(f)
+		report.Checked++
+		report.Results = append(report.Results, verifyItemJSON{Archive: f, OK: ok, Error: why})
+		if ok {
+			if !a.opts.JSON {
+				fmt.Printf("OK    %s\n", f)
+			}
+		} else {
+			report.Failed++
+			if !a.opts.JSON {
+				fmt.Fprintf(os.Stderr, "FAIL  %s (%s)\n", f, why)
 			}
 		}
-		if ok && !a.verifyFullRead(f) {
-			ok = false
-			why = "data error during full read"
-		}
-		if ok && !a.checkManifestEntries(f) {
-			ok = false
-			why = "manifest mismatch"
-		}
-		if ok {
-			fmt.Printf("OK    %s\n", f)
-		} else {
-			fmt.Fprintf(os.Stderr, "FAIL  %s (%s)\n", f, why)
-			failed = true
-		}
-		if !a.opts.VerifyAll {
-			break
-		}
 	}
-	if failed {
+	report.OK = report.Failed == 0
+	if a.opts.JSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+	}
+	if !report.OK {
 		a.exit(1)
 	}
 	a.exit(0)
 }
 
+type listJSONEntry struct {
+	Name     string `json:"name"`
+	Mode     string `json:"mode"`
+	Type     string `json:"type"`
+	Size     int64  `json:"size"`
+	ModTime  string `json:"mod_time"`
+	Uid      int    `json:"uid"`
+	Gid      int    `json:"gid"`
+	Linkname string `json:"linkname"`
+}
+
+type listReportJSON struct {
+	Archive  string            `json:"archive"`
+	Manifest map[string]string `json:"manifest"`
+	Entries  []listJSONEntry   `json:"entries"`
+}
+
 func (a *App) listMode() {
 	cfg := a.cfg
-	a.requireVars("BACKUP_DIR", "BACKUP_PREFIX")
 	if errs := cfg.ValidateCommon(); len(errs) > 0 {
 		a.logValidationErrors(errs)
 	}
-	if !isDir(cfg.BackupDir) {
-		a.die("backup directory does not exist: %s", cfg.BackupDir)
+	if a.opts.ListFile == "" {
+		a.requireVars("BACKUP_DIR", "BACKUP_PREFIX")
+		if !isDir(cfg.BackupDir) {
+			a.die("backup directory does not exist: %s", cfg.BackupDir)
+		}
 	}
-	if err := ensureDir(cfg.LogDir, "log directory"); err != nil {
-		a.die("%s", err.Error())
-	}
-	a.setupRunTmp()
-	a.acquireLock()
 
 	var f string
 	if a.opts.ListFile != "" {
@@ -117,17 +184,69 @@ func (a *App) listMode() {
 		if !filepath.IsAbs(lf) {
 			lf = filepath.Join(mustGetwd(), lf)
 		}
+		lf = filepath.Clean(lf)
 		if !isRegularFile(lf) {
 			a.die("archive not found: %s", lf)
+		}
+		if err := a.requireDecryptionFor(lf); err != nil {
+			a.die("%s", err.Error())
 		}
 		f = lf
 	} else {
 		f = a.selectArchive()
 	}
+
+	if a.opts.JSON {
+		mf, ok := readKVFile(f + ".manifest")
+		if !ok || mf == nil {
+			mf = map[string]string{}
+		}
+		var entries []archiveEntryInfo
+		err := a.withPlainArchive(f, func(plain string) error {
+			var err error
+			entries, err = a.listPlainEntries(plain)
+			return err
+		})
+		if err != nil {
+			if a.ctx.Err() != nil {
+				a.exit(1)
+			}
+			a.die("cannot list archive: %s", f)
+		}
+		out := make([]listJSONEntry, 0, len(entries))
+		for _, e := range entries {
+			mode := e.Mode
+			if mode.Perm() == 0 && !mode.IsDir() && mode&os.ModeSymlink == 0 {
+				mode |= 0o644
+			}
+			kind := e.Kind
+			if kind == "" {
+				kind = zipEntryKind(mode)
+			}
+			out = append(out, listJSONEntry{
+				Name:     e.Name,
+				Mode:     fileModeString(mode),
+				Type:     kind,
+				Size:     e.Size,
+				ModTime:  e.ModTime.Format("2006-01-02 15:04:05"),
+				Uid:      e.Uid,
+				Gid:      e.Gid,
+				Linkname: e.Linkname,
+			})
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(listReportJSON{Archive: f, Manifest: mf, Entries: out})
+		a.exit(0)
+	}
+
 	if pathExists(f + ".manifest") {
 		fmt.Println("--- manifest ---")
 		if data, err := os.ReadFile(f + ".manifest"); err == nil {
 			fmt.Print(string(data))
+			if len(data) > 0 && data[len(data)-1] != '\n' {
+				fmt.Println()
+			}
 		}
 		fmt.Println("--- contents ---")
 	}
@@ -138,6 +257,22 @@ func (a *App) listMode() {
 		a.die("cannot list archive: %s", f)
 	}
 	a.exit(0)
+}
+
+func parseStatusEpoch(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func (a *App) statusMode() {
@@ -160,40 +295,51 @@ func (a *App) statusMode() {
 			fmt.Println()
 		}
 	}
-	result := manifestValue(sf, "RESULT")
-	archive := manifestValue(sf, "ARCHIVE")
-	epochStr := manifestValue(sf, "TIMESTAMP_EPOCH")
-	epoch, ok := parseUint(epochStr)
-	if !ok {
-		epoch = 0
+	m := parseKV(data)
+	result := m["RESULT"]
+	archive := m["ARCHIVE"]
+	epoch, epochOK := parseStatusEpoch(m["TIMESTAMP_EPOCH"])
+	ageSec := int64(0)
+	if epochOK {
+		ageSec = time.Now().Unix() - epoch
+		if ageSec < 0 {
+			ageSec = 0
+		}
 	}
-	ageHours := int((time.Now().Unix() - int64(epoch)) / 3600)
+	ageHours := int(ageSec / 3600)
+
+	// Freshness must compare seconds, not integer-truncated hours: a backup
+	// 1h01m old exceeds a 1h limit even though floor(hours) == 1.
 	failMsg := ""
-	if result != "success" {
+	switch {
+	case result != "success":
 		r := result
 		if r == "" {
 			r = "unknown"
 		}
 		failMsg = fmt.Sprintf("last backup did not succeed (RESULT=%s)", r)
-	} else if archive != "" {
+	case archive == "":
+		failMsg = "status file has empty ARCHIVE for a successful backup"
+	default:
 		if fi, err := os.Stat(archive); err != nil || !fi.Mode().IsRegular() {
 			failMsg = fmt.Sprintf("last backup archive is missing: %s", archive)
-		} else if cfg.MaxBackupAgeHours > 0 && ageHours > cfg.MaxBackupAgeHours {
+		} else if !epochOK {
+			failMsg = fmt.Sprintf("status file has invalid TIMESTAMP_EPOCH: %s", m["TIMESTAMP_EPOCH"])
+		} else if cfg.MaxBackupAgeHours > 0 && ageSec > int64(cfg.MaxBackupAgeHours)*3600 {
 			failMsg = fmt.Sprintf("last successful backup is %dh old (limit: %dh)", ageHours, cfg.MaxBackupAgeHours)
 		}
-	} else if cfg.MaxBackupAgeHours > 0 && ageHours > cfg.MaxBackupAgeHours {
-		failMsg = fmt.Sprintf("last successful backup is %dh old (limit: %dh)", ageHours, cfg.MaxBackupAgeHours)
 	}
+
 	if a.opts.JSON {
 		payload := map[string]any{
 			"ok":              failMsg == "",
 			"result":          result,
-			"mode":            manifestValue(sf, "MODE"),
+			"mode":            m["MODE"],
 			"archive":         archive,
-			"timestamp_local": manifestValue(sf, "TIMESTAMP_LOCAL"),
-			"timestamp_utc":   manifestValue(sf, "TIMESTAMP_UTC"),
+			"timestamp_local": m["TIMESTAMP_LOCAL"],
+			"timestamp_utc":   m["TIMESTAMP_UTC"],
 			"timestamp_epoch": epoch,
-			"message":         manifestValue(sf, "MESSAGE"),
+			"message":         m["MESSAGE"],
 			"age_hours":       ageHours,
 			"max_age_hours":   cfg.MaxBackupAgeHours,
 		}
@@ -203,11 +349,6 @@ func (a *App) statusMode() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(payload)
-		if failMsg != "" {
-			a.log.Errorf("%s", failMsg)
-			a.exit(1)
-		}
-		a.exit(0)
 	}
 	if failMsg != "" {
 		a.log.Errorf("%s", failMsg)
@@ -264,6 +405,7 @@ func (a *App) doctorMode() {
 			"MAX_BACKUP_AGE_DAYS":       strconv.Itoa(cfg.MaxBackupAgeDays),
 			"MAX_BACKUP_TOTAL_MB":       strconv.Itoa(cfg.MaxBackupTotalMB),
 			"MAX_BACKUP_AGE_HOURS":      strconv.Itoa(cfg.MaxBackupAgeHours),
+			"HOOK_TIMEOUT_SECONDS":      strconv.Itoa(cfg.HookTimeoutSeconds),
 			"SYNC_TARGETS":              strings.Join(cfg.SyncTargets, " "),
 		},
 	}
@@ -281,12 +423,13 @@ func (a *App) doctorMode() {
 	} else {
 		add("config", "OK", "all configuration values are valid")
 	}
-	// 2. Required vars
+	// 2. Required vars (effective values, so --target-dir satisfies SOURCE_DIR)
 	var missing []string
-	for _, key := range []string{"SOURCE_DIR", "BACKUP_DIR"} {
-		if cfg.Raw[key] == "" {
-			missing = append(missing, key)
-		}
+	if cfg.SourceDir == "" {
+		missing = append(missing, "SOURCE_DIR")
+	}
+	if cfg.BackupDir == "" {
+		missing = append(missing, "BACKUP_DIR")
 	}
 	if len(missing) > 0 {
 		hasError = true
@@ -388,13 +531,17 @@ func (a *App) doctorMode() {
 			}
 		}
 	}
-	// 7. Exclude file
-	if cfg.ExcludeFile != "" {
-		if _, err := buildExcluder(cfg); err != nil {
+	// 7. Exclude rules
+	if cfg.ExcludeFile != "" || len(a.opts.Excludes) > 0 {
+		if _, err := buildExcluder(cfg, a.opts.Excludes...); err != nil {
 			hasError = true
 			add("exclude", "ERROR", "cannot read EXCLUDE_FILE: "+cfg.ExcludeFile)
 		} else {
-			add("exclude", "OK", cfg.ExcludeFile)
+			msg := "built-in exclude rules OK"
+			if cfg.ExcludeFile != "" {
+				msg = cfg.ExcludeFile
+			}
+			add("exclude", "OK", msg)
 		}
 	}
 	// 8. External tools
@@ -419,7 +566,7 @@ func (a *App) doctorMode() {
 	}
 	needsRsync := false
 	for _, t := range cfg.SyncTargets {
-		if strings.Contains(t, ":") {
+		if isRemoteSyncTarget(t) {
 			needsRsync = true
 		}
 	}
@@ -452,11 +599,12 @@ func (a *App) doctorMode() {
 	if cfg.LogDir != "" {
 		sf := filepath.Join(cfg.LogDir, "."+cfg.Prefix+".status")
 		if isRegularFile(sf) {
-			result := manifestValue(sf, "RESULT")
+			st, _ := readKVFile(sf)
+			result := st["RESULT"]
 			if result == "success" {
-				add("status", "OK", "last backup succeeded at "+manifestValue(sf, "TIMESTAMP_LOCAL"))
+				add("status", "OK", "last backup succeeded at "+st["TIMESTAMP_LOCAL"])
 			} else {
-				add("status", "WARN", fmt.Sprintf("last backup RESULT=%s (%s)", result, manifestValue(sf, "MESSAGE")))
+				add("status", "WARN", fmt.Sprintf("last backup RESULT=%s (%s)", result, st["MESSAGE"]))
 			}
 		} else {
 			add("status", "SKIP", "no status file yet")

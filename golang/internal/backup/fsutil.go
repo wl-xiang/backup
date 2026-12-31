@@ -2,13 +2,11 @@ package backup
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -37,12 +35,6 @@ func ensureDir(p, what string) error {
 		return fmt.Errorf("cannot create %s: %s", what, p)
 	}
 	return nil
-}
-
-func removeAllQuiet(p string) {
-	if p != "" {
-		_ = os.RemoveAll(p)
-	}
 }
 
 func removeQuiet(p string) {
@@ -121,22 +113,6 @@ func existingParent(p string) string {
 	return "/"
 }
 
-func fileMtime(path string) int64 {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return fi.ModTime().Unix()
-}
-
-func fileMtimeTime(path string) time.Time {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return time.Time{}
-	}
-	return fi.ModTime()
-}
-
 func lchownIfRoot(path string, uid, gid int) {
 	if os.Geteuid() == 0 {
 		_ = os.Lchown(path, uid, gid)
@@ -194,11 +170,30 @@ func setXattrs(path string, attrs map[string][]byte) {
 	}
 }
 
+// fullPermMode extracts the permission and special bits settable via chmod
+// (setuid, setgid, sticky plus standard rwx bits), excluding file-type bits.
+func fullPermMode(mode os.FileMode) os.FileMode {
+	return mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+}
+
+// syncXattrs copies user.* xattrs from src to dst and removes user.* xattrs on
+// dst that are no longer present on src (so deleting an ACL/xattr propagates).
+func syncXattrs(src, dst string) {
+	srcAttrs := listXattrs(src)
+	dstAttrs := listXattrs(dst)
+	for name := range dstAttrs {
+		if strings.HasPrefix(name, "user.") {
+			if _, ok := srcAttrs[name]; !ok {
+				_ = syscall.Removexattr(dst, name)
+			}
+		}
+	}
+	setXattrs(dst, srcAttrs)
+}
+
 // ---------------------------------------------------------------------------
 // Context-aware copy
 // ---------------------------------------------------------------------------
-
-var errCanceled = errors.New("canceled")
 
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) (int64, error) {
 	if buf == nil {
@@ -397,13 +392,4 @@ func fileModeString(mode fs.FileMode) string {
 	}
 	copy(b[1:], perms)
 	return string(b[:])
-}
-
-func sortedDirEntries(dir string) ([]fs.DirEntry, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	return entries, nil
 }

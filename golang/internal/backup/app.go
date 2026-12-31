@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -49,20 +50,19 @@ type App struct {
 	partialOldDir         string
 	partialPlaced         []string
 
-	excluder *ExcludeMatcher
+	src SourceSpec
 
-	srcKind          string
-	srcBase          string
-	srcMember        string
-	srcPattern       string
-	srcMembers       []string
-	sourceMatchCount int
+	procMu     sync.Mutex
+	activePIDs map[int]struct{}
 
-	failureEnv map[string]string
+	// plainCache holds decrypted plaintext copies within a single invocation,
+	// keyed by cleaned archive path and validated by size+mtime, so one run
+	// decrypts an encrypted archive at most once. Wiped in cleanup.
+	plainCache map[string]cachedPlain
 }
 
 func NewApp(meta Meta, cfg *Config, opts *Options, ctx context.Context, log *Logger) *App {
-	return &App{meta: meta, cfg: cfg, opts: *opts, log: log, ctx: ctx, failureEnv: map[string]string{}}
+	return &App{meta: meta, cfg: cfg, opts: *opts, log: log, ctx: ctx, plainCache: make(map[string]cachedPlain)}
 }
 
 func (a *App) exit(code int) {
@@ -103,22 +103,8 @@ func (a *App) ensureRunTmp() error {
 	return nil
 }
 
-func (a *App) buildExcluder() *ExcludeMatcher {
-	ex, err := buildExcluder(a.cfg)
-	if err != nil {
-		a.die("cannot read EXCLUDE_FILE: %s", a.cfg.ExcludeFile)
-	}
-	a.excluder = ex
-	return ex
-}
-
 func (a *App) setSourceState(spec SourceSpec) {
-	a.srcKind = spec.Kind
-	a.srcBase = spec.Base
-	a.srcMember = spec.Member
-	a.srcPattern = spec.Pattern
-	a.srcMembers = spec.Members
-	a.sourceMatchCount = spec.MatchCount
+	a.src = spec
 }
 
 // ---------------------------------------------------------------------------
@@ -211,18 +197,20 @@ func (a *App) cleanup(exitCode int) {
 	a.ensureServiceStarted(cleanupCtx)
 	if exitCode != 0 && exitCode != 3 && !a.failureHookRan {
 		a.failureHookRan = true
-		a.failureEnv = map[string]string{
+		failureEnv := map[string]string{
 			"FAILURE_EXIT_CODE": strconv.Itoa(exitCode),
 			"FAILURE_MODE":      a.runMode,
 			"FAILURE_REASON":    a.log.LastError(),
 		}
 		if hasHook(a.cfg, "ON_FAILURE_COMMAND") {
-			a.runHookChain(cleanupCtx, "ON_FAILURE", "ON_FAILURE_COMMAND")
+			a.runHookChain(cleanupCtx, "ON_FAILURE", "ON_FAILURE_COMMAND", failureEnv)
 		}
 	}
 	if a.runTmpDir != "" {
 		_ = os.RemoveAll(a.runTmpDir)
+		a.runTmpDir = ""
 	}
+	a.plainCache = nil
 	if a.lock != nil {
 		a.lock.Release()
 	}
@@ -247,32 +235,20 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (a *App) tmpDir() string {
-	if a.runTmpDir != "" {
-		return a.runTmpDir
-	}
-	if t := os.Getenv("TMPDIR"); t != "" {
-		return t
-	}
-	return "/tmp"
-}
-
-func (a *App) writeChecksum(file string) {
+func (a *App) writeChecksum(file string) error {
 	hash, err := sha256File(file)
 	if err != nil || hash == "" {
-		a.log.Warnf("could not compute checksum for %s", file)
-		return
+		if err == nil {
+			err = fmt.Errorf("empty checksum")
+		}
+		return fmt.Errorf("compute checksum for %s: %v", file, err)
 	}
-	tmp := filepath.Join(a.tmpDir(), fmt.Sprintf("checksum.%d.tmp", os.Getpid()))
-	content := fmt.Sprintf("%s  %s\n", hash, filepath.Base(file))
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		a.log.Warnf("could not write %s.sha256", file)
-		return
+	content := fmt.Sprintf("%s  %s\n", hash, cleanKVValue(filepath.Base(file)))
+	// Write the temp file in the target directory so rename is atomic (never EXDEV).
+	if err := atomicWriteFile(file+".sha256", []byte(content), 0o600); err != nil {
+		return fmt.Errorf("write %s.sha256: %v", file, err)
 	}
-	if err := os.Rename(tmp, file+".sha256"); err != nil {
-		_ = os.Remove(tmp)
-		a.log.Warnf("could not write %s.sha256", file)
-	}
+	return nil
 }
 
 func (a *App) checkChecksum(file string, quiet bool) bool {
@@ -297,30 +273,56 @@ func (a *App) checkChecksum(file string, quiet bool) bool {
 		expected = expected[:i]
 	}
 	actual, err := sha256File(file)
-	if err != nil || actual == "" || actual != expected {
+	if err != nil || actual == "" || !strings.EqualFold(actual, expected) {
 		a.log.Errorf("checksum mismatch for %s", file)
 		return false
 	}
 	return true
 }
 
-func manifestValue(path, key string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if strings.HasPrefix(line, key+"=") {
-			return strings.TrimPrefix(line, key+"=")
+// cleanKVValue prevents values containing newlines, carriage returns or NUL
+// bytes from forging additional KEY=VALUE lines in manifests/status files.
+func cleanKVValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\n', '\r':
+			return ' '
+		case 0:
+			return -1
+		default:
+			return r
 		}
-	}
-	return ""
+	}, v)
 }
 
-func (a *App) writeManifest(file string, entries int, sizeKB int64, duration int64, tarRC int, sourceDir, sourceKind string) {
+// parseKV parses KEY=VALUE lines once into a map (first key wins, CR stripped).
+func parseKV(data []byte) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		i := strings.IndexByte(line, '=')
+		if i <= 0 {
+			continue
+		}
+		key := line[:i]
+		if _, exists := out[key]; !exists {
+			out[key] = line[i+1:]
+		}
+	}
+	return out
+}
+
+func readKVFile(path string) (map[string]string, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return parseKV(data), true
+}
+
+func (a *App) writeManifest(file string, entries int, sizeKB int64, duration int64, tarRC int, sourceDir, sourceKind string) error {
 	if file == "" {
-		return
+		return fmt.Errorf("cannot write manifest for empty archive path")
 	}
 	enc := 0
 	if a.cfg.Encrypted {
@@ -346,18 +348,13 @@ TAR_RC=%d
 ARCHIVE_FORMAT=%s
 COMPRESSOR=%s
 ENCRYPTED=%d
-`, host, sourceDir, sourceKind, filepath.Base(file), now.Format("20060102_150405"),
+`, cleanKVValue(host), cleanKVValue(sourceDir), cleanKVValue(sourceKind), cleanKVValue(filepath.Base(file)), now.Format("20060102_150405"),
 		now.UTC().Format("2006-01-02T15:04:05Z"), now.Unix(), entries, sizeKB, duration, tarRC,
 		a.cfg.ArchiveFormat, a.cfg.Compressor, enc)
-	tmp := filepath.Join(a.tmpDir(), fmt.Sprintf("manifest.%d.tmp", os.Getpid()))
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		a.log.Warnf("could not write manifest for %s", file)
-		return
+	if err := atomicWriteFile(file+".manifest", []byte(content), 0o600); err != nil {
+		return fmt.Errorf("write manifest for %s: %v", file, err)
 	}
-	if err := os.Rename(tmp, file+".manifest"); err != nil {
-		_ = os.Remove(tmp)
-		a.log.Warnf("could not write manifest for %s", file)
-	}
+	return nil
 }
 
 func (a *App) statusFile() string {
@@ -369,7 +366,6 @@ func (a *App) writeStatus(result, archive, msg string) {
 		return
 	}
 	sf := a.statusFile()
-	msg = strings.ReplaceAll(msg, "\n", " ")
 	now := time.Now()
 	content := fmt.Sprintf(`RESULT=%s
 MODE=backup
@@ -378,14 +374,8 @@ TIMESTAMP_LOCAL=%s
 TIMESTAMP_UTC=%s
 TIMESTAMP_EPOCH=%d
 MESSAGE=%s
-`, result, archive, now.Format("20060102_150405"), now.UTC().Format("2006-01-02T15:04:05Z"), now.Unix(), msg)
-	tmp := fmt.Sprintf("%s.tmp.%d", sf, os.Getpid())
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		a.log.Warnf("could not write status file: %s", sf)
-		return
-	}
-	if err := os.Rename(tmp, sf); err != nil {
-		_ = os.Remove(tmp)
+`, cleanKVValue(result), cleanKVValue(archive), now.Format("20060102_150405"), now.UTC().Format("2006-01-02T15:04:05Z"), now.Unix(), cleanKVValue(msg))
+	if err := atomicWriteFile(sf, []byte(content), 0o600); err != nil {
 		a.log.Warnf("could not write status file: %s", sf)
 	}
 }
@@ -465,8 +455,7 @@ func (a *App) checkFreeSpace(spec SourceSpec) {
 	}
 }
 
-func (a *App) checkRestoreSpace(archive string) {
-	needBytes := a.estimateExtractBytes(archive)
+func (a *App) checkRestoreSpace(needBytes int64) {
 	if needBytes <= 0 {
 		return
 	}
@@ -572,6 +561,9 @@ func (a *App) selectArchive() string {
 			if !a.checkChecksum(file, true) {
 				a.die("checksum mismatch for restore archive: %s", file)
 			}
+		} else if a.cfg.StrictTar {
+			a.log.Errorf("missing checksum sidecar: %s (STRICT_TAR=1)", file+".sha256")
+			a.die("cannot verify restore archive checksum: missing checksum sidecar for %s", file)
 		} else if !a.isArchiveReadable(file) {
 			a.die("backup archive is corrupt or unreadable: %s", file)
 		}
@@ -589,6 +581,9 @@ func (a *App) selectArchive() string {
 				return f
 			}
 			a.log.Warnf("skipping archive with checksum mismatch: %s", f)
+		} else if a.cfg.StrictTar {
+			a.log.Errorf("missing checksum sidecar: %s (STRICT_TAR=1)", f+".sha256")
+			a.log.Warnf("skipping unreadable archive (missing checksum sidecar under STRICT_TAR=1): %s", f)
 		} else {
 			if a.isArchiveReadable(f) {
 				if err := a.requireDecryptionFor(f); err != nil {
@@ -709,26 +704,45 @@ func (a *App) cleanupOldFiles(sp cleanupSpec) {
 	}
 }
 
+func hasNumericSuffixAfter(name, marker string) bool {
+	i := strings.LastIndex(name, marker)
+	if i < 0 {
+		return false
+	}
+	digits := name[i+len(marker):]
+	if digits == "" {
+		return false
+	}
+	for j := 0; j < len(digits); j++ {
+		if digits[j] < '0' || digits[j] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) cleanupStaleArtifacts() {
+	ownPrefix := a.cfg.Prefix + "_"
 	entries, err := os.ReadDir(a.cfg.BackupDir)
 	if err == nil {
 		for _, de := range entries {
+			name := de.Name()
+			full := filepath.Join(a.cfg.BackupDir, name)
 			if de.IsDir() {
 				continue
 			}
-			name := de.Name()
-			full := filepath.Join(a.cfg.BackupDir, name)
-			if strings.HasPrefix(name, a.cfg.Prefix+"_backup_") && strings.Contains(name, ".part.") {
+			if strings.HasPrefix(name, ownPrefix+"backup_") && hasNumericSuffixAfter(name, ".part.") {
 				if os.Remove(full) == nil {
 					a.log.Warnf("removed stale partial archive: %s", full)
 				}
 				continue
 			}
-			if strings.Contains(name, ".sha256.tmp.") || strings.Contains(name, ".manifest.tmp.") {
+			isOwnTmp := strings.HasPrefix(name, "."+ownPrefix) || strings.HasPrefix(name, ownPrefix)
+			if isOwnTmp && (strings.Contains(name, ".sha256.tmp.") || strings.Contains(name, ".manifest.tmp.")) {
 				_ = os.Remove(full)
 				continue
 			}
-			if strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".manifest") {
+			if strings.HasPrefix(name, ownPrefix) && (strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".manifest")) {
 				archive := strings.TrimSuffix(strings.TrimSuffix(full, ".sha256"), ".manifest")
 				if !pathExists(archive) {
 					if os.Remove(full) == nil {
@@ -742,10 +756,21 @@ func (a *App) cleanupStaleArtifacts() {
 		_ = os.RemoveAll(filepath.Join(a.cfg.BackupDir, ".staging"))
 	}
 	if entries, err := os.ReadDir(a.cfg.LogDir); err == nil {
+		now := time.Now()
 		for _, de := range entries {
 			name := de.Name()
 			if strings.HasPrefix(name, "."+a.cfg.Prefix+"_restore_entries.") || strings.HasPrefix(name, ".verify.") {
 				_ = os.RemoveAll(filepath.Join(a.cfg.LogDir, name))
+				continue
+			}
+			// Remove stale run temp dirs (containing decrypted plaintext) left behind
+			// by SIGKILLed runs older than 24h; never touch fresh active dirs.
+			if de.IsDir() && strings.HasPrefix(name, "."+a.cfg.Prefix+"_tmp.") {
+				if fi, err := de.Info(); err == nil && now.Sub(fi.ModTime()) > 24*time.Hour {
+					if os.RemoveAll(filepath.Join(a.cfg.LogDir, name)) == nil {
+						a.log.Warnf("removed stale run temp directory: %s", filepath.Join(a.cfg.LogDir, name))
+					}
+				}
 			}
 		}
 	}

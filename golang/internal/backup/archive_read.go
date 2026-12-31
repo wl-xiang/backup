@@ -47,6 +47,7 @@ func (a *App) gpgDecryptFile(in, out string) error {
 	if err != nil {
 		return err
 	}
+	_ = f.Chmod(0o600)
 	var args []string
 	if a.cfg.GpgPassphrase != "" {
 		args = []string{"--batch", "--yes", "--quiet", "--pinentry-mode", "loopback",
@@ -68,8 +69,18 @@ func (a *App) gpgDecryptFile(in, out string) error {
 	return closeErr
 }
 
-// withPlainArchive decrypts .gpg archives to a temporary file in the run temp
-// directory, invokes fn on the plaintext path, then removes the temp file.
+type cachedPlain struct {
+	size    int64
+	mtimeNS int64
+	plain   string
+}
+
+// withPlainArchive provides the plaintext path of an archive. Non-encrypted
+// archives pass their own path directly. Encrypted archives are decrypted into
+// a private (0700) run temp directory with 0600 files and cached for the rest
+// of the invocation, so a command that validates, sizes and extracts an
+// encrypted archive runs gpg --decrypt only once. All cached plaintext files
+// are wiped together with runTmpDir in cleanup.
 func (a *App) withPlainArchive(archive string, fn func(plain string) error) error {
 	if !strings.HasSuffix(archive, ".gpg") {
 		return fn(archive)
@@ -77,30 +88,44 @@ func (a *App) withPlainArchive(archive string, fn func(plain string) error) erro
 	if _, err := exec.LookPath("gpg"); err != nil {
 		return fmt.Errorf("gpg is required to read encrypted archive: %s", archive)
 	}
-	if a.cfg.GpgRecipient == "" && a.cfg.GpgPassphrase == "" {
-		return fmt.Errorf("archive is encrypted but neither GPG_RECIPIENT nor GPG_PASSPHRASE_FILE is configured: %s", archive)
+	if err := a.requireDecryptionFor(archive); err != nil {
+		return err
 	}
-	if err := a.ensureRunTmp(); err != nil || a.runTmpDir == "" {
-		return fmt.Errorf("internal error: no temp directory for decryption")
+	fi, err := os.Stat(archive)
+	if err != nil {
+		return fmt.Errorf("cannot stat archive: %s", archive)
+	}
+	key := filepath.Clean(archive)
+	if a.plainCache == nil {
+		a.plainCache = make(map[string]cachedPlain)
+	}
+	if ent, ok := a.plainCache[key]; ok {
+		if ent.size == fi.Size() && ent.mtimeNS == fi.ModTime().UnixNano() && isRegularFile(ent.plain) {
+			return fn(ent.plain)
+		}
+		removeQuiet(ent.plain)
+		delete(a.plainCache, key)
+	}
+	if err := a.ensureRunTmp(); err != nil {
+		return fmt.Errorf("cannot create temp directory for decryption: %v", err)
 	}
 	base := strings.TrimSuffix(filepath.Base(archive), ".gpg")
-	if base == "" {
-		base = fmt.Sprintf("plain.%d", os.Getpid())
+	base = cleanKVValue(base)
+	if len(base) > 60 {
+		base = base[:60]
 	}
-	out := filepath.Join(a.runTmpDir, base)
-	a.plainTmp = out
+	if base == "" {
+		base = "archive"
+	}
+	out := filepath.Join(a.runTmpDir, fmt.Sprintf("%d-%s.tar", len(a.plainCache)+1, base))
 	if err := a.gpgDecryptFile(archive, out); err != nil {
 		removeQuiet(out)
-		a.plainTmp = ""
 		if a.ctx.Err() != nil {
 			return a.ctx.Err()
 		}
 		return fmt.Errorf("failed to decrypt archive: %s", archive)
 	}
-	defer func() {
-		removeQuiet(out)
-		a.plainTmp = ""
-	}()
+	a.plainCache[key] = cachedPlain{size: fi.Size(), mtimeNS: fi.ModTime().UnixNano(), plain: out}
 	return fn(out)
 }
 
@@ -272,9 +297,11 @@ func (s *tarStream) closeForce() {
 	if s.stdout != nil {
 		_ = s.stdout.Close()
 	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_, _ = s.cmd.Process.Wait()
+	if s.cmd != nil {
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		_ = s.cmd.Wait()
 	}
 	if s.gz != nil {
 		_ = s.gz.Close()
@@ -296,6 +323,7 @@ type archiveEntryInfo struct {
 	Uid      int
 	Gid      int
 	Linkname string
+	Kind     string // file, dir, symlink, hardlink, other
 }
 
 func listTarEntries(ctx context.Context, plain string, log *Logger) ([]archiveEntryInfo, error) {
@@ -325,12 +353,41 @@ func listTarEntries(ctx context.Context, plain string, log *Logger) ([]archiveEn
 			Uid:      h.Uid,
 			Gid:      h.Gid,
 			Linkname: h.Linkname,
+			Kind:     tarEntryKind(h.Typeflag),
 		})
 	}
 	if err := ts.Finish(); err != nil {
 		return nil, err
 	}
 	return entries, nil
+}
+
+func tarEntryKind(flag byte) string {
+	switch flag {
+	case tar.TypeDir:
+		return "dir"
+	case tar.TypeSymlink:
+		return "symlink"
+	case tar.TypeLink:
+		return "hardlink"
+	case tar.TypeReg, tar.TypeRegA:
+		return "file"
+	default:
+		return "other"
+	}
+}
+
+func zipEntryKind(mode fs.FileMode) string {
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return "symlink"
+	case mode.IsDir():
+		return "dir"
+	case mode.IsRegular():
+		return "file"
+	default:
+		return "other"
+	}
 }
 
 func readZipSymlink(f *zip.File) (string, error) {
@@ -359,6 +416,7 @@ func listZipEntries(plain string) ([]archiveEntryInfo, error) {
 			Mode:    f.Mode(),
 			Size:    int64(f.UncompressedSize64),
 			ModTime: f.Modified,
+			Kind:    zipEntryKind(f.Mode()),
 		}
 		if e.Mode&os.ModeSymlink != 0 {
 			link, err := readZipSymlink(f)
@@ -392,53 +450,77 @@ func (a *App) isArchiveReadable(archive string) bool {
 	return err == nil
 }
 
-func (a *App) verifyFullRead(archive string) bool {
-	err := a.withPlainArchive(archive, func(plain string) error {
-		if detectArchiveFormat(plain) == "zip" {
-			zr, err := zip.OpenReader(plain)
-			if err != nil {
-				return err
-			}
-			defer zr.Close()
-			buf := make([]byte, 128*1024)
-			for _, f := range zr.File {
-				rc, err := f.Open()
-				if err != nil {
-					return err
-				}
-				_, cerr := copyWithContext(a.ctx, io.Discard, rc, buf)
-				closeErr := rc.Close()
-				if cerr != nil {
-					return cerr
-				}
-				if closeErr != nil {
-					return closeErr
-				}
-			}
-			return nil
-		}
-		ts, err := openTarStream(a.ctx, plain, a.log)
+// fullReadPlainArchive streams every member body of a plaintext archive to
+// discard, verifying gzip CRC / zstd exit status for tar and per-file CRC32
+// for zip, and returns the exact entry count (matching listPlainEntries).
+func (a *App) fullReadPlainArchive(plain string) (int, error) {
+	if detectArchiveFormat(plain) == "zip" {
+		zr, err := zip.OpenReader(plain)
 		if err != nil {
-			return err
+			return 0, err
 		}
+		defer zr.Close()
 		buf := make([]byte, 128*1024)
-		for {
-			_, err := ts.Next()
-			if err == io.EOF {
-				break
+		count := 0
+		for _, f := range zr.File {
+			if err := a.ctx.Err(); err != nil {
+				return 0, err
 			}
+			rc, err := f.Open()
 			if err != nil {
-				ts.closeForce()
-				return err
+				return 0, err
 			}
-			if _, err := copyWithContext(a.ctx, io.Discard, ts, buf); err != nil {
-				ts.closeForce()
-				return err
+			_, cerr := copyWithContext(a.ctx, io.Discard, rc, buf)
+			closeErr := rc.Close()
+			if cerr != nil {
+				return 0, cerr
 			}
+			if closeErr != nil {
+				return 0, closeErr
+			}
+			count++
 		}
-		return ts.Finish()
+		return count, nil
+	}
+	ts, err := openTarStream(a.ctx, plain, a.log)
+	if err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 128*1024)
+	count := 0
+	for {
+		if err := a.ctx.Err(); err != nil {
+			ts.closeForce()
+			return 0, err
+		}
+		_, err := ts.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			ts.closeForce()
+			return 0, err
+		}
+		if _, err := copyWithContext(a.ctx, io.Discard, ts, buf); err != nil {
+			ts.closeForce()
+			return 0, err
+		}
+		count++
+	}
+	if err := ts.Finish(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (a *App) verifyFullReadAndCount(archive string) (int, bool) {
+	count := 0
+	err := a.withPlainArchive(archive, func(plain string) error {
+		var err error
+		count, err = a.fullReadPlainArchive(plain)
+		return err
 	})
-	return err == nil
+	return count, err == nil
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +577,7 @@ func (a *App) validateArchiveMembers(archive string) error {
 				ts.closeForce()
 				return fmt.Errorf("archive contains unsupported member type (device/fifo): %s", archive)
 			case tar.TypeSymlink, tar.TypeLink:
-				if isUnsafeLinkTarget(h.Linkname) {
+				if h.Linkname == "" || isUnsafeLinkTarget(h.Linkname) {
 					ts.closeForce()
 					return fmt.Errorf("archive contains unsafe link target: %s", h.Name)
 				}
@@ -541,7 +623,7 @@ type dirMeta struct {
 
 func applyFileMeta(path string, mode fs.FileMode, modTime time.Time, uid, gid int, xattrs map[string][]byte) {
 	lchownIfRoot(path, uid, gid)
-	_ = os.Chmod(path, mode)
+	_ = os.Chmod(path, fullPermMode(mode))
 	if len(xattrs) > 0 {
 		setXattrs(path, xattrs)
 	}
@@ -559,12 +641,44 @@ func targetWithin(dest, name string) (string, error) {
 	return target, nil
 }
 
+// removeTargetForWrite removes an existing entry at target without following
+// symlinks, so a later regular file entry can never be redirected through an
+// earlier symlink to overwrite another file.
+func removeTargetForWrite(target string) error {
+	fi, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.IsDir() {
+		return os.RemoveAll(target)
+	}
+	return os.Remove(target)
+}
+
+func ensureDirPathForExtraction(target string) error {
+	if fi, err := os.Lstat(target); err == nil && !fi.IsDir() {
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+	}
+	return os.MkdirAll(target, 0o700)
+}
+
+type pendingHardlink struct {
+	target     string
+	linkTarget string
+}
+
 func (a *App) extractTar(plain, dest string) error {
 	ts, err := openTarStream(a.ctx, plain, a.log)
 	if err != nil {
 		return err
 	}
 	var dirs []dirMeta
+	var pendingLinks []pendingHardlink
 	fail := func(err error) error {
 		ts.closeForce()
 		return err
@@ -594,12 +708,15 @@ func (a *App) extractTar(plain, dest string) error {
 		mode := h.FileInfo().Mode()
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o700); err != nil {
+			if err := ensureDirPathForExtraction(target); err != nil {
 				return fail(err)
 			}
 			dirs = append(dirs, dirMeta{path: target, mode: mode, modTime: h.ModTime, uid: h.Uid, gid: h.Gid, xattrs: xattrsFromHeader(h)})
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+				return fail(err)
+			}
+			if err := removeTargetForWrite(target); err != nil {
 				return fail(err)
 			}
 			f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -616,17 +733,22 @@ func (a *App) extractTar(plain, dest string) error {
 			}
 			applyFileMeta(target, mode, h.ModTime, h.Uid, h.Gid, xattrsFromHeader(h))
 		case tar.TypeSymlink:
+			if h.Linkname == "" || isUnsafeLinkTarget(h.Linkname) {
+				return fail(fmt.Errorf("unsafe link target: %s", h.Linkname))
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return fail(err)
 			}
-			_ = os.Remove(target)
+			if err := removeTargetForWrite(target); err != nil {
+				return fail(err)
+			}
 			if err := os.Symlink(h.Linkname, target); err != nil {
 				return fail(err)
 			}
 			lchownIfRoot(target, h.Uid, h.Gid)
 		case tar.TypeLink:
 			linkName := cleanMemberName(h.Linkname)
-			if isUnsafeMemberName(linkName) {
+			if linkName == "" || linkName == "." || isUnsafeMemberName(linkName) || isUnsafeLinkTarget(h.Linkname) {
 				return fail(fmt.Errorf("unsafe link target: %s", h.Linkname))
 			}
 			linkTarget, err := targetWithin(dest, linkName)
@@ -636,8 +758,15 @@ func (a *App) extractTar(plain, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return fail(err)
 			}
-			_ = os.Remove(target)
+			if err := removeTargetForWrite(target); err != nil {
+				return fail(err)
+			}
 			if err := os.Link(linkTarget, target); err != nil {
+				if os.IsNotExist(err) {
+					// Target member appears later in the archive (or chained).
+					pendingLinks = append(pendingLinks, pendingHardlink{target: target, linkTarget: linkTarget})
+					continue
+				}
 				return fail(err)
 			}
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
@@ -648,6 +777,29 @@ func (a *App) extractTar(plain, dest string) error {
 	}
 	if err := ts.Finish(); err != nil {
 		return err
+	}
+	// Resolve deferred hardlinks in passes to support out-of-order and chained
+	// hardlinks, finishing before restrictive directory modes are applied.
+	for len(pendingLinks) > 0 {
+		var remaining []pendingHardlink
+		progressed := false
+		for _, pl := range pendingLinks {
+			if err := os.MkdirAll(filepath.Dir(pl.target), 0o700); err != nil {
+				return err
+			}
+			if err := os.Link(pl.linkTarget, pl.target); err != nil {
+				if os.IsNotExist(err) {
+					remaining = append(remaining, pl)
+					continue
+				}
+				return err
+			}
+			progressed = true
+		}
+		if !progressed {
+			return fmt.Errorf("cannot resolve hardlink target: %s", remaining[0].linkTarget)
+		}
+		pendingLinks = remaining
 	}
 	sort.SliceStable(dirs, func(i, j int) bool { return len(dirs[i].path) > len(dirs[j].path) })
 	for _, d := range dirs {
@@ -686,18 +838,20 @@ func (a *App) extractZip(plain, dest string) error {
 			if err != nil {
 				return err
 			}
-			if isUnsafeLinkTarget(link) {
+			if link == "" || isUnsafeLinkTarget(link) {
 				return fmt.Errorf("unsafe link target: %s", rawName)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}
-			_ = os.Remove(target)
+			if err := removeTargetForWrite(target); err != nil {
+				return err
+			}
 			if err := os.Symlink(link, target); err != nil {
 				return err
 			}
 		case f.FileInfo().IsDir() || strings.HasSuffix(rawName, "/"):
-			if err := os.MkdirAll(target, 0o700); err != nil {
+			if err := ensureDirPathForExtraction(target); err != nil {
 				return err
 			}
 			dirs = append(dirs, dirMeta{path: target, mode: mode, modTime: f.Modified})
@@ -705,6 +859,9 @@ func (a *App) extractZip(plain, dest string) error {
 			return fmt.Errorf("unsupported member type (device/fifo): %s", rawName)
 		default:
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+				return err
+			}
+			if err := removeTargetForWrite(target); err != nil {
 				return err
 			}
 			rc, err := f.Open()

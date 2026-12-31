@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 )
@@ -62,11 +63,9 @@ func (m *mirrorState) syncMeta(srcPath string, info os.FileInfo, dst string) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		lchownIfRoot(dst, int(st.Uid), int(st.Gid))
 	}
-	_ = os.Chmod(dst, mode)
+	_ = os.Chmod(dst, fullPermMode(mode))
 	if m.app.cfg.PreserveXattrs {
-		if attrs := listXattrs(srcPath); len(attrs) > 0 {
-			setXattrs(dst, attrs)
-		}
+		syncXattrs(srcPath, dst)
 	}
 	if !info.ModTime().IsZero() {
 		_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
@@ -77,23 +76,19 @@ func (m *mirrorState) syncRegular(src, dst string, info os.FileInfo) error {
 	if existing, err := os.Lstat(dst); err == nil {
 		if existing.Mode().IsRegular() && existing.Size() == info.Size() && existing.ModTime().Equal(info.ModTime()) {
 			// Quick check matches: only refresh metadata if it drifted.
-			if existing.Mode().Perm() != info.Mode().Perm() {
-				_ = os.Chmod(dst, info.Mode().Perm())
+			if fullPermMode(existing.Mode()) != fullPermMode(info.Mode()) {
+				_ = os.Chmod(dst, fullPermMode(info.Mode()))
 			}
 			if m.app.cfg.PreserveXattrs {
-				if attrs := listXattrs(src); len(attrs) > 0 {
-					setXattrs(dst, attrs)
-				}
+				syncXattrs(src, dst)
 			}
-			if existing.ModTime().Equal(info.ModTime()) {
-				return nil
-			}
-			_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
 			return nil
 		}
-		_ = os.RemoveAll(dst)
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
 	}
-	if err := copyFileSimple(src, dst, info.Mode().Perm()); err != nil {
+	if err := copyFileSimple(src, dst, fullPermMode(info.Mode())); err != nil {
 		return err
 	}
 	m.syncMeta(src, info, dst)
@@ -113,7 +108,9 @@ func (m *mirrorState) syncEntry(srcPath, rel string, info os.FileInfo) error {
 	switch {
 	case info.IsDir():
 		if existing, err := os.Lstat(dst); err == nil && !existing.IsDir() {
-			_ = os.RemoveAll(dst)
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
 		}
 		if err := os.MkdirAll(dst, 0o700); err != nil {
 			return err
@@ -159,7 +156,9 @@ func (m *mirrorState) syncEntry(srcPath, rel string, info os.FileInfo) error {
 					return nil
 				}
 			}
-			_ = os.RemoveAll(dst)
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
 		}
 		if err := os.Symlink(link, dst); err != nil {
 			return err
@@ -264,7 +263,21 @@ func (a *App) mirrorToStaging(spec SourceSpec, ex *ExcludeMatcher, relBackup, re
 		if err := st.deleteExtraneous(a.stagingDir, ""); err != nil {
 			return err
 		}
-		for rel, info := range st.dirs {
+		// Apply deepest directories first so restrictive parent permissions cannot
+		// prevent chmod/utimes/xattr updates on their children.
+		rels := make([]string, 0, len(st.dirs))
+		for rel := range st.dirs {
+			rels = append(rels, rel)
+		}
+		sort.Slice(rels, func(i, j int) bool {
+			di, dj := strings.Count(rels[i], "/"), strings.Count(rels[j], "/")
+			if di != dj {
+				return di > dj
+			}
+			return rels[i] > rels[j]
+		})
+		for _, rel := range rels {
+			info := st.dirs[rel]
 			dst := filepath.Join(a.stagingDir, filepath.FromSlash(rel))
 			src := filepath.Join(a.cfg.SourceDir, filepath.FromSlash(rel))
 			st.syncMeta(src, info, dst)
@@ -304,30 +317,48 @@ func (a *App) syncTargets(archive string) bool {
 	if len(a.cfg.SyncTargets) == 0 {
 		return true
 	}
-	files := []string{archive}
+	// Copy sidecars before the archive so observers watching a sync destination
+	// never see a newly arrived archive without its checksum/manifest.
+	var sidecars []string
 	for _, side := range []string{".sha256", ".manifest"} {
 		if pathExists(archive + side) {
-			files = append(files, archive+side)
+			sidecars = append(sidecars, archive+side)
 		}
 	}
+	files := append(append([]string{}, sidecars...), archive)
 	ok := true
 	for _, target := range a.cfg.SyncTargets {
 		if err := a.ctx.Err(); err != nil {
 			return false
 		}
 		a.log.Infof("syncing archive to: %s", target)
-		if strings.Contains(target, ":") {
+		if isRemoteSyncTarget(target) {
 			if _, err := exec.LookPath("rsync"); err != nil {
 				a.log.Errorf("sync to %s failed: rsync not found in PATH", target)
 				ok = false
 				continue
 			}
-			args := append([]string{"-a", "--partial"}, files...)
-			args = append(args, strings.TrimSuffix(target, "/")+"/")
-			cmd := exec.CommandContext(a.ctx, "rsync", args...)
-			cmd.Stdout = loggerWriter{log: a.log}
-			cmd.Stderr = loggerWriter{log: a.log}
-			if err := cmd.Run(); err != nil {
+			dest := strings.TrimSuffix(target, "/") + "/"
+			// rsync sorts its file list lexicographically (the bare archive path
+			// precedes archive+".manifest"/".sha256"), so two separate invocations
+			// are required to publish sidecars strictly before the archive.
+			groups := [][]string{files}
+			if len(sidecars) > 0 {
+				groups = [][]string{sidecars, {archive}}
+			}
+			failed := false
+			for _, grp := range groups {
+				args := append([]string{"-a", "--partial", "--"}, grp...)
+				args = append(args, dest)
+				cmd := exec.CommandContext(a.ctx, "rsync", args...)
+				cmd.Stdout = loggerWriter{log: a.log}
+				cmd.Stderr = loggerWriter{log: a.log}
+				if err := cmd.Run(); err != nil {
+					failed = true
+					break
+				}
+			}
+			if failed {
 				a.log.Errorf("sync to %s failed", target)
 				ok = false
 			}

@@ -173,9 +173,9 @@ func (a *App) restoreMode() {
 		a.die("STOP_COMMAND is set but START_COMMAND is empty; refusing to stop without start")
 	}
 
-	a.setupRunTmp()
 	archive := a.selectArchive()
-	archiveKind := manifestValue(archive+".manifest", "SOURCE_KIND")
+	manifest, _ := readKVFile(archive + ".manifest")
+	archiveKind := manifest["SOURCE_KIND"]
 	restorePartial := false
 	switch archiveKind {
 	case "file", "glob":
@@ -185,9 +185,14 @@ func (a *App) restoreMode() {
 	}
 	configKind := a.configSourceKind()
 	if restorePartial && !a.opts.TargetDirGiven {
-		if configKind == "file" || configKind == "glob" {
-			cfg.SourceDir = filepath.Dir(cfg.ConfigSourceDir)
+		// Partial archives merge into the source parent directory. This must
+		// depend on the configured path only, never on whether the backed-up
+		// file still exists on disk right now (a missing file used to be
+		// restored as a directory named after the file).
+		if cfg.ConfigSourceDir == "" {
+			a.die("restore target is not configured (set SOURCE_DIR or pass --target-dir)")
 		}
+		cfg.SourceDir = filepath.Dir(cfg.ConfigSourceDir)
 	} else if !restorePartial && !a.opts.TargetDirGiven {
 		if configKind == "file" || configKind == "glob" {
 			a.die("archive is a full directory backup but SOURCE_DIR is not a directory: %s (use --target-dir DIR)", cfg.ConfigSourceDir)
@@ -197,15 +202,16 @@ func (a *App) restoreMode() {
 
 	manageService := true
 	if restorePartial {
-		expected := cfg.ConfigSourceDir
-		if configKind == "file" || configKind == "glob" {
-			expected = filepath.Dir(cfg.ConfigSourceDir)
-		}
-		if cfg.SourceDir != expected {
+		if cfg.ConfigSourceDir == "" || cfg.SourceDir != filepath.Dir(cfg.ConfigSourceDir) {
 			manageService = false
 		}
 	} else if cfg.SourceDir != cfg.ConfigSourceDir {
 		manageService = false
+	}
+	if restorePartial {
+		a.setSourceState(SourceSpec{Kind: archiveKind, Base: cfg.SourceDir, SourceDir: cfg.SourceDir, MatchCount: 1})
+	} else {
+		a.setSourceState(SourceSpec{Kind: "dir", Base: filepath.Dir(cfg.SourceDir), Member: filepath.Base(cfg.SourceDir), Members: []string{filepath.Base(cfg.SourceDir)}, SourceDir: cfg.SourceDir, MatchCount: 1})
 	}
 	if cfg.ManageServiceForTarget {
 		manageService = true
@@ -218,7 +224,6 @@ func (a *App) restoreMode() {
 		if err := ensureDir(cfg.LogDir, "log directory"); err != nil {
 			a.die("%s", err.Error())
 		}
-		_ = a.buildExcluder()
 		a.acquireLock()
 		startEpoch = time.Now()
 		ts = a.uniqueTimestamp()
@@ -229,13 +234,21 @@ func (a *App) restoreMode() {
 		a.log.Infof("restore mode started (timestamp: %s)", ts)
 	}
 
-	if matches, _ := filepath.Glob(cfg.SourceDir + ".pre_restore.*"); len(matches) > 0 {
-		a.die("found leftover from an interrupted restore: %s (move or remove it manually before restoring)", matches[0])
+	// Scan by directory prefix instead of filepath.Glob so SOURCE_DIR paths
+	// containing glob metacharacters ('[', '*', '?') never break detection.
+	leftoverParent := filepath.Dir(cfg.SourceDir)
+	leftoverPrefix := filepath.Base(cfg.SourceDir) + ".pre_restore."
+	if entries, err := os.ReadDir(leftoverParent); err == nil {
+		for _, de := range entries {
+			if strings.HasPrefix(de.Name(), leftoverPrefix) {
+				a.die("found leftover from an interrupted restore: %s (move or remove it manually before restoring)", filepath.Join(leftoverParent, de.Name()))
+			}
+		}
 	}
 
 	a.log.Infof("archive to restore: %s", archive)
-	if pathExists(archive + ".manifest") {
-		a.log.Infof("archive source: %s (created %s)", manifestValue(archive+".manifest", "SOURCE_DIR"), manifestValue(archive+".manifest", "TIMESTAMP_UTC"))
+	if manifest != nil {
+		a.log.Infof("archive source: %s (created %s)", manifest["SOURCE_DIR"], manifest["TIMESTAMP_UTC"])
 	}
 	if restorePartial {
 		a.log.Infof("restore mode   : partial merge (source kind: %s)", archiveKind)
@@ -247,10 +260,11 @@ func (a *App) restoreMode() {
 		}
 		a.die("archive failed member validation; refusing to restore: %s", archive)
 	}
-	a.checkRestoreSpace(archive)
+	needBytes := a.estimateExtractBytes(archive)
+	a.checkRestoreSpace(needBytes)
 
 	if a.opts.DryRun {
-		needKB := (a.estimateExtractBytes(archive) + 1023) / 1024
+		needKB := (needBytes + 1023) / 1024
 		a.log.Infof("dry-run: restore would run")
 		a.log.Infof("archive        : %s", archive)
 		a.log.Infof("restore target : %s", cfg.SourceDir)
@@ -359,12 +373,7 @@ func (a *App) restoreMode() {
 					SourceDir:  cfg.SourceDir,
 					MatchCount: len(snapMembers),
 				}
-				a.srcKind = snapKind
-				a.srcBase = cfg.SourceDir
-				a.srcMember = ""
-				if err := a.createPreRestoreSnapshot(pre, src, snapKind); err != nil {
-					return
-				}
+				a.createPreRestoreSnapshot(pre, src)
 			} else {
 				a.log.Infof("no existing target files to include in the pre-restore snapshot")
 			}
@@ -379,12 +388,7 @@ func (a *App) restoreMode() {
 				SourceDir:  cfg.SourceDir,
 				MatchCount: 1,
 			}
-			a.srcKind = "dir"
-			a.srcBase = src.Base
-			a.srcMember = src.Member
-			if err := a.createPreRestoreSnapshot(pre, src, "dir"); err != nil {
-				return
-			}
+			a.createPreRestoreSnapshot(pre, src)
 		} else {
 			a.log.Warnf("source dir does not exist, skipping pre-restore backup")
 		}
@@ -503,19 +507,27 @@ func (a *App) restoreMode() {
 	a.exit(0)
 }
 
-func (a *App) createPreRestoreSnapshot(pre string, src SourceSpec, sourceKind string) error {
-	stats, err := a.makeArchive(pre, src, a.excluder, "", "")
+// createPreRestoreSnapshot archives the pre-restore state with NO exclude
+// filter so safety snapshots are complete even when EXCLUDE_FILE /
+// EXCLUDE_PATTERNS would skip those files. Sidecar write failures abort the
+// restore before touching target data.
+func (a *App) createPreRestoreSnapshot(pre string, src SourceSpec) {
+	stats, err := a.makeArchive(pre, src, nil, "", "")
 	if err != nil {
 		if a.ctx.Err() != nil {
 			a.exit(1)
 		}
 		a.log.Errorf("pre-restore backup failed. See %s", a.log.path)
 		a.exit(1)
-		return err
 	}
-	a.writeChecksum(pre)
-	a.writeManifest(pre, stats.Entries, stats.SizeKB, 0, stats.TarRC, a.cfg.SourceDir, sourceKind)
+	if err := a.writeChecksum(pre); err != nil {
+		a.log.Errorf("pre-restore checksum failed: %v", err)
+		a.exit(1)
+	}
+	if err := a.writeManifest(pre, stats.Entries, stats.SizeKB, 0, stats.TarRC, a.cfg.SourceDir, src.Kind); err != nil {
+		a.log.Errorf("pre-restore manifest failed: %v", err)
+		a.exit(1)
+	}
 	syncFS()
 	a.log.Infof("pre-restore backup created")
-	return nil
 }
